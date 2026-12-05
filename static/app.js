@@ -52,6 +52,8 @@
   const btnReset = document.getElementById("btnReset");
   const btnHandsFree = document.getElementById("btnHandsFree");
   const btnPtt = document.getElementById("btnPtt");
+  const btnCopyLog = document.getElementById("btnCopyLog");
+  const btnCopyLogLabel = document.getElementById("btnCopyLogLabel");
   const btnClearLog = document.getElementById("btnClearLog");
 
   const metricClearMs = document.getElementById("metricClearMs");
@@ -96,28 +98,48 @@
   let navTriggeredAt = null;
   let navPendingFirstAudio = false;
 
-  // Mic / Hands-Free VAD + Optional PTT State
+  // Mic / Hands-Free 20 ms VAD + Optional PTT State
   let micStream = null;
   let micCtx = null;
   let micNode = null;
+  let micFramesFlowing = false;
   let handsFreeEnabled = true;
   let isPttDown = false;
   let micSampleQueue = [];
-  const MIC_CHUNK_SAMPLES = 640; // 40 ms at 16 kHz for responsive hands-free VAD
-  const BARGE_IN_RMS_MIN = 0.030;
-  const BARGE_IN_HOLD_MS = 140;
-  const SPEECH_END_SILENCE_MS = 650;
-  const BARGE_IN_COOLDOWN_MS = 600;
-  let noiseFloorRms = 0.008;
-  let speechOnsetAccumMs = 0;
+  let vadFrameBuf = [];
+  let vadHitWindow = [];
+  let resamplePos = 0;
+  let resamplePrevSample = null;
+  const MIC_CHUNK_SAMPLES = 640; // 40 ms wire packet at 16 kHz
+  const VAD_FRAME_SAMPLES = 320; // 20 ms VAD frame at 16 kHz
+  const VAD_WINDOW_FRAMES = 8; // 8 * 20 ms = 160 ms sliding window
+  const VAD_DUCK_HITS = 3;
+  const VAD_ONSET_HITS = 5;
+  const SPEECH_END_SILENCE_MS = 700;
+  const BARGE_IN_COOLDOWN_MS = 500;
+  const FIRST_AUDIO_GRACE_MS = 250;
+  let noiseFloorRms = 0.005;
   let speechSilenceAccumMs = 0;
   let handsFreeUserSpeaking = false;
+  let isDucked = false;
+  let duckRestoreTimer = null;
+  let bargeInBlockTimer = null;
+  let firstAudioGraceUntilMs = 0;
   let lastBargeInAt = 0;
   let bargeInBlockedEpoch = -1;
   let micFirstChunkLogged = false;
+  const logLines = [];
+  const MAX_LOG_LINES = 500;
+  let copyResetTimer = null;
 
   function updateMicStatusUI() {
-    if (!micStream) return;
+    if (!micStream || !micFramesFlowing) {
+      if (micStream && !micFramesFlowing) {
+        micStatus.textContent = "Mic: Initializing capture...";
+        micStatus.className = "mic-status";
+      }
+      return;
+    }
     if (isPttDown) {
       micStatus.textContent = "Mic: TRANSMITTING (PTT)";
       micStatus.className = "mic-status mic-live";
@@ -125,7 +147,7 @@
       micStatus.textContent = "Mic: Hands-Free LIVE (16 kHz)";
       micStatus.className = "mic-status mic-live";
     } else if (handsFreeEnabled) {
-      micStatus.textContent = `Mic: Hands-Free Ready (${micCtx ? micCtx.sampleRate : 48000} Hz -> 16 kHz)`;
+      micStatus.textContent = `Mic: Hands-Free Ready (${micCtx ? micCtx.sampleRate : 16000} Hz -> 16 kHz)`;
       micStatus.className = "mic-status mic-ready";
     } else {
       micStatus.textContent = "Mic: PTT Fallback Mode";
@@ -152,10 +174,11 @@
     const now = new Date();
     const ts =
       now.toTimeString().slice(0, 8) + "." + String(now.getMilliseconds()).padStart(3, "0");
-    eventLog.textContent += `[${ts}] ${message}\n`;
-    if (eventLog.textContent.length > 14000) {
-      eventLog.textContent = eventLog.textContent.slice(-10000);
+    logLines.push(`[${ts}] ${message}`);
+    if (logLines.length > MAX_LOG_LINES) {
+      logLines.splice(0, logLines.length - MAX_LOG_LINES);
     }
+    eventLog.textContent = logLines.join("\n") + "\n";
     eventLog.scrollTop = eventLog.scrollHeight;
   }
 
@@ -751,8 +774,48 @@
     } catch (_) {}
   }
 
+  function clearDuckState(restoreGain = false) {
+    if (duckRestoreTimer) {
+      clearTimeout(duckRestoreTimer);
+      duckRestoreTimer = null;
+    }
+    if (isDucked && restoreGain && playbackCtx && masterGain) {
+      const now = playbackCtx.currentTime;
+      masterGain.gain.cancelScheduledValues(now);
+      masterGain.gain.setValueAtTime(Math.max(masterGain.gain.value, 0.0001), now);
+      masterGain.gain.linearRampToValueAtTime(1.0, now + 0.04);
+    }
+    isDucked = false;
+  }
+
+  function applyPreOnsetDuck() {
+    if (!playbackCtx || !masterGain || activeSources.size === 0) return;
+    if (!isDucked) {
+      isDucked = true;
+      const now = playbackCtx.currentTime;
+      masterGain.gain.cancelScheduledValues(now);
+      masterGain.gain.setValueAtTime(Math.max(masterGain.gain.value, 0.0001), now);
+      masterGain.gain.linearRampToValueAtTime(0.15, now + 0.02);
+    }
+    if (duckRestoreTimer) clearTimeout(duckRestoreTimer);
+    duckRestoreTimer = setTimeout(() => {
+      duckRestoreTimer = null;
+      if (!handsFreeUserSpeaking) {
+        clearDuckState(true);
+      }
+    }, 400);
+  }
+
+  function clearBargeInBlockTimer() {
+    if (bargeInBlockTimer) {
+      clearTimeout(bargeInBlockTimer);
+      bargeInBlockTimer = null;
+    }
+  }
+
   function stopLocalAudioPlayback(playChimeReason) {
     const t0 = performance.now();
+    clearDuckState(false);
     if (playbackCtx && masterGain) {
       const oldGain = masterGain;
       const oldSources = Array.from(activeSources);
@@ -765,28 +828,22 @@
       masterGain.gain.setValueAtTime(1.0, playbackCtx.currentTime);
       masterGain.connect(playbackCtx.destination);
 
-      // 15 ms exponential ramp down on old gain + stop & disconnect old nodes
+      // Immediate stop + disconnect of all scheduled/active Web Audio nodes
       const now = playbackCtx.currentTime;
       oldGain.gain.cancelScheduledValues(now);
-      oldGain.gain.setValueAtTime(Math.max(oldGain.gain.value, 0.0001), now);
-      oldGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.015);
-
+      oldGain.gain.setValueAtTime(0.0001, now);
       for (const src of oldSources) {
         src.onended = null;
         try {
-          src.stop(now + 0.016);
+          src.stop(0);
+        } catch (_) {}
+        try {
+          src.disconnect();
         } catch (_) {}
       }
-      setTimeout(() => {
-        for (const src of oldSources) {
-          try {
-            src.disconnect();
-          } catch (_) {}
-        }
-        try {
-          oldGain.disconnect();
-        } catch (_) {}
-      }, 30);
+      try {
+        oldGain.disconnect();
+      } catch (_) {}
 
       // Skip chime during hands-free voice_barge_in to avoid acoustic echo into live mic
       if (playChimeReason && playChimeReason !== "voice_barge_in") {
@@ -800,10 +857,21 @@
     const nowMs = performance.now();
     if (nowMs - lastBargeInAt < BARGE_IN_COOLDOWN_MS) return;
     lastBargeInAt = nowMs;
-    speechOnsetAccumMs = 0;
+    vadHitWindow.length = 0;
     speechSilenceAccumMs = 0;
     handsFreeUserSpeaking = true;
     bargeInBlockedEpoch = currentEpoch;
+
+    // 1.5s fail-safe reset if server ack never arrives
+    clearBargeInBlockTimer();
+    bargeInBlockTimer = setTimeout(() => {
+      bargeInBlockTimer = null;
+      if (bargeInBlockedEpoch !== -1) {
+        logEvent(`bargeInBlockedEpoch=${bargeInBlockedEpoch} 1.5s fail-safe reset`);
+        bargeInBlockedEpoch = -1;
+        clearDuckState(true);
+      }
+    }, 1500);
 
     const clearMs = stopLocalAudioPlayback(null);
     const clearRounded = Math.max(0, Math.round(clearMs * 10) / 10);
@@ -820,11 +888,11 @@
   function triggerLocalHandsFreeSpeechEnd() {
     if (!handsFreeUserSpeaking) return;
     handsFreeUserSpeaking = false;
-    speechOnsetAccumMs = 0;
+    vadHitWindow.length = 0;
     speechSilenceAccumMs = 0;
     flushMicQueue(true);
     setCompanionActivity("SEARCHING", "Checking live context & grounding");
-    logEvent(`hands-free speech end -> flushing audio_stream_end (epoch=${currentEpoch})`);
+    logEvent(`hands-free speech end -> awaiting grounded response (epoch=${currentEpoch})`);
     sendJson({ type: "control", action: "voice_end" });
   }
 
@@ -835,6 +903,7 @@
     }
     if (msg.epoch > bargeInBlockedEpoch) {
       bargeInBlockedEpoch = -1;
+      clearBargeInBlockTimer();
     }
     telemetryEpoch.textContent = String(currentEpoch);
 
@@ -893,7 +962,14 @@
     if (!playbackCtx || !masterGain) return;
 
     if (msg.epoch > currentEpoch) {
+      if (activeSources.size > 0) {
+        stopLocalAudioPlayback(null);
+      }
       currentEpoch = msg.epoch;
+      if (msg.epoch > bargeInBlockedEpoch) {
+        bargeInBlockedEpoch = -1;
+        clearBargeInBlockTimer();
+      }
       telemetryEpoch.textContent = String(currentEpoch);
     }
 
@@ -935,8 +1011,10 @@
     if (!startedUtterances.has(msg.utterance_id)) {
       startedUtterances.add(msg.utterance_id);
       handsFreeUserSpeaking = false;
-      speechOnsetAccumMs = 0;
+      vadHitWindow.length = 0;
       speechSilenceAccumMs = 0;
+      firstAudioGraceUntilMs = performance.now() + FIRST_AUDIO_GRACE_MS;
+      clearDuckState(true);
       if (currentMode !== "NAVIGATION") {
         setCompanionActivity("SPEAKING", activeNarrationName || "Guide response");
       }
@@ -967,21 +1045,32 @@
   // Push-to-Talk Microphone Capture (16 kHz Mono Signed 16-bit LE PCM)
   // =========================================================================
 
-  function resampleTo16k(float32Input, sourceRate) {
+  // Stateful continuous linear interpolation to 16 kHz (never drops boundary samples)
+  function resampleTo16kContinuous(float32Input, sourceRate) {
+    if (!float32Input || float32Input.length === 0) {
+      return new Float32Array(0);
+    }
     if (sourceRate === IN_SAMPLE_RATE) {
       return float32Input;
     }
-    const ratio = sourceRate / IN_SAMPLE_RATE;
-    const outLength = Math.floor(float32Input.length / ratio);
-    const output = new Float32Array(outLength);
-    for (let i = 0; i < outLength; i++) {
-      const srcIdx = i * ratio;
-      const idx0 = Math.floor(srcIdx);
-      const idx1 = Math.min(idx0 + 1, float32Input.length - 1);
-      const frac = srcIdx - idx0;
-      output[i] = float32Input[idx0] * (1 - frac) + float32Input[idx1] * frac;
+    const step = sourceRate / IN_SAMPLE_RATE;
+    const inLen = float32Input.length;
+    if (resamplePrevSample === null) {
+      resamplePrevSample = float32Input[0];
+      resamplePos = 0;
     }
-    return output;
+    const out = [];
+    while (resamplePos < inLen) {
+      const idx = Math.floor(resamplePos);
+      const frac = resamplePos - idx;
+      const s0 = idx < 0 ? resamplePrevSample : float32Input[idx];
+      const s1 = idx + 1 < inLen ? float32Input[idx + 1] : float32Input[inLen - 1];
+      out.push(s0 + (s1 - s0) * frac);
+      resamplePos += step;
+    }
+    resamplePos -= inLen;
+    resamplePrevSample = float32Input[inLen - 1];
+    return Float32Array.from(out);
   }
 
   function float32ToInt16Base64(samples) {
@@ -1024,65 +1113,124 @@
     return Math.sqrt(sumSq / samples.length);
   }
 
+  function process20msVadFrame(frame320) {
+    if (!handsFreeEnabled || isPttDown) {
+      vadHitWindow.length = 0;
+      speechSilenceAccumMs = 0;
+      return;
+    }
+
+    const rms = computeRms(frame320);
+    const nowMs = performance.now();
+    const inGrace = nowMs < firstAudioGraceUntilMs;
+    const startThreshold = Math.max(0.015, noiseFloorRms * 3.0);
+    const endThreshold = Math.max(0.012, noiseFloorRms * 1.8);
+
+    // Freeze noise floor whenever user is speaking or guide audio is playing
+    if (!handsFreeUserSpeaking && activeSources.size === 0 && !inGrace) {
+      noiseFloorRms = noiseFloorRms * 0.995 + Math.min(rms, 0.02) * 0.005;
+    }
+
+    if (!handsFreeUserSpeaking) {
+      const hit = !inGrace && rms >= startThreshold ? 1 : 0;
+      vadHitWindow.push(hit);
+      if (vadHitWindow.length > VAD_WINDOW_FRAMES) {
+        vadHitWindow.shift();
+      }
+      let hits = 0;
+      for (let i = 0; i < vadHitWindow.length; i++) {
+        hits += vadHitWindow[i];
+      }
+
+      if (hits >= VAD_ONSET_HITS) {
+        clearDuckState(false);
+        vadHitWindow.length = 0;
+        if (activeSources.size > 0) {
+          triggerLocalHandsFreeBargeIn(rms);
+        } else {
+          handsFreeUserSpeaking = true;
+          speechSilenceAccumMs = 0;
+          setCompanionActivity("LISTENING", "Hearing your question...");
+          logEvent(`hands-free speech onset while idle (rms=${rms.toFixed(3)}, floor=${noiseFloorRms.toFixed(3)})`);
+        }
+      } else if (hits >= VAD_DUCK_HITS && activeSources.size > 0) {
+        applyPreOnsetDuck();
+      }
+    } else {
+      if (rms < endThreshold) {
+        speechSilenceAccumMs += 20;
+        if (speechSilenceAccumMs >= SPEECH_END_SILENCE_MS) {
+          triggerLocalHandsFreeSpeechEnd();
+        }
+      } else {
+        speechSilenceAccumMs = 0;
+      }
+    }
+  }
+
   function handleMicSamples(float32Chunk, sourceRate) {
+    if (!micFramesFlowing && float32Chunk && float32Chunk.length > 0) {
+      micFramesFlowing = true;
+      updateMicStatusUI();
+      logEvent(`Mic capture frames flowing (${sourceRate} Hz -> ${IN_SAMPLE_RATE} Hz)`);
+    }
     if (!wsConnected || !sessionStarted) return;
     if (!handsFreeEnabled && !isPttDown) return;
 
-    const resampled = resampleTo16k(float32Chunk, sourceRate);
-    const rms = computeRms(resampled);
-    const frameMs = (resampled.length / IN_SAMPLE_RATE) * 1000;
-
-    // Push PCM first so speech onset audio is always queued before voice_end flush
+    const resampled = resampleTo16kContinuous(float32Chunk, sourceRate);
     for (let i = 0; i < resampled.length; i++) {
-      micSampleQueue.push(resampled[i]);
+      const s = resampled[i];
+      micSampleQueue.push(s);
+      vadFrameBuf.push(s);
     }
     if (micSampleQueue.length >= MIC_CHUNK_SAMPLES) {
       flushMicQueue(false);
     }
+    while (vadFrameBuf.length >= VAD_FRAME_SAMPLES) {
+      const frame = vadFrameBuf.splice(0, VAD_FRAME_SAMPLES);
+      process20msVadFrame(frame);
+    }
+  }
 
-    // Hands-free adaptive speech onset + end-of-speech Hybrid VAD detector
-    if (handsFreeEnabled && !isPttDown) {
-      const startThreshold = Math.max(BARGE_IN_RMS_MIN, noiseFloorRms * 2.5);
-      const endThreshold = Math.max(0.016, noiseFloorRms * 1.6);
-
-      if (!handsFreeUserSpeaking) {
-        if (rms >= startThreshold) {
-          speechOnsetAccumMs += frameMs;
-          if (speechOnsetAccumMs >= BARGE_IN_HOLD_MS) {
-            if (activeSources.size > 0) {
-              triggerLocalHandsFreeBargeIn(rms);
-            } else {
-              // Speaking during a quiet interval between POIs
-              handsFreeUserSpeaking = true;
-              speechOnsetAccumMs = 0;
-              speechSilenceAccumMs = 0;
-              setCompanionActivity("LISTENING", "Hearing your question...");
-              logEvent(`hands-free speech onset while idle (rms=${rms.toFixed(3)})`);
-            }
-          }
-        } else {
-          speechOnsetAccumMs = Math.max(0, speechOnsetAccumMs - frameMs * 0.5);
-          // Slowly adapt ambient noise floor when not speaking
-          noiseFloorRms = noiseFloorRms * 0.96 + Math.min(rms, 0.025) * 0.04;
-        }
-      } else {
-        if (rms < endThreshold) {
-          speechSilenceAccumMs += frameMs;
-          if (speechSilenceAccumMs >= SPEECH_END_SILENCE_MS) {
-            triggerLocalHandsFreeSpeechEnd();
-          }
-        } else {
-          speechSilenceAccumMs = 0;
-        }
+  function teardownMicrophone() {
+    micFramesFlowing = false;
+    resamplePos = 0;
+    resamplePrevSample = null;
+    vadFrameBuf.length = 0;
+    vadHitWindow.length = 0;
+    if (micNode) {
+      try {
+        micNode.disconnect();
+      } catch (_) {}
+      micNode = null;
+    }
+    if (micCtx) {
+      try {
+        micCtx.close();
+      } catch (_) {}
+      micCtx = null;
+    }
+    if (micStream) {
+      for (const track of micStream.getTracks()) {
+        try {
+          track.stop();
+        } catch (_) {}
       }
-    } else {
-      speechOnsetAccumMs = 0;
-      speechSilenceAccumMs = 0;
+      micStream = null;
     }
   }
 
   async function initMicrophoneUpfront() {
-    if (micStream) return true;
+    if (micStream && micCtx && micNode) {
+      const tracksAlive = micStream.getAudioTracks().some((t) => t.readyState === "live");
+      if (tracksAlive) {
+        if (micCtx.state === "suspended") {
+          await micCtx.resume();
+        }
+        return true;
+      }
+      teardownMicrophone();
+    }
     try {
       micStream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -1090,14 +1238,21 @@
           noiseSuppression: true,
           autoGainControl: true,
           channelCount: 1,
+          sampleRate: IN_SAMPLE_RATE,
         },
       });
 
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      micCtx = new AudioCtx();
+      try {
+        micCtx = new AudioCtx({ sampleRate: IN_SAMPLE_RATE });
+      } catch (_) {
+        micCtx = new AudioCtx();
+      }
       if (micCtx.state === "suspended") {
         await micCtx.resume();
       }
+      resamplePos = 0;
+      resamplePrevSample = null;
       const source = micCtx.createMediaStreamSource(micStream);
 
       if (micCtx.audioWorklet) {
@@ -1144,10 +1299,11 @@
       }
 
       updateMicStatusUI();
-      logEvent(`Microphone ready at ${micCtx.sampleRate} Hz (hands-free=${handsFreeEnabled})`);
+      logEvent(`Microphone initialized (${micCtx.sampleRate} Hz -> ${IN_SAMPLE_RATE} Hz, awaiting frames)`);
       return true;
     } catch (err) {
-      micStatus.textContent = "Mic: Permission denied";
+      teardownMicrophone();
+      micStatus.textContent = "Mic: Permission denied / error";
       micStatus.className = "mic-status";
       logEvent(`Mic error: ${err.message || err}`);
       return false;
@@ -1180,6 +1336,13 @@
 
     ws.onopen = () => {
       wsConnected = true;
+      currentEpoch = 0;
+      bargeInBlockedEpoch = -1;
+      clearBargeInBlockTimer();
+      startedUtterances.clear();
+      completedUtterances.clear();
+      drainedUtterances.clear();
+      telemetryEpoch.textContent = "0";
       setConnectionStatus("CONNECTED", "pill-connected");
       btnNav.disabled = false;
       btnPtt.disabled = false;
@@ -1206,9 +1369,21 @@
     };
 
     ws.onclose = () => {
+      stopLocalAudioPlayback(null);
+      clearBargeInBlockTimer();
       wsConnected = false;
       sessionStarted = false;
       isPttDown = false;
+      handsFreeUserSpeaking = false;
+      vadHitWindow.length = 0;
+      vadFrameBuf.length = 0;
+      micSampleQueue.length = 0;
+      currentEpoch = 0;
+      bargeInBlockedEpoch = -1;
+      startedUtterances.clear();
+      completedUtterances.clear();
+      drainedUtterances.clear();
+      telemetryEpoch.textContent = "0";
       btnPtt.classList.remove("ptt-active");
       setConnectionStatus("DISCONNECTED");
       btnNav.disabled = true;
@@ -1216,7 +1391,7 @@
       btnReset.disabled = true;
       btnPause.disabled = true;
       updateMicStatusUI();
-      logEvent("WebSocket closed");
+      logEvent("WebSocket closed -> flushed playback & reset epoch=0");
     };
   }
 
@@ -1383,9 +1558,12 @@
     latestCandidates = [];
     sessionStarted = false;
     handsFreeUserSpeaking = false;
-    speechOnsetAccumMs = 0;
+    vadHitWindow.length = 0;
+    vadFrameBuf.length = 0;
     speechSilenceAccumMs = 0;
     bargeInBlockedEpoch = -1;
+    clearBargeInBlockTimer();
+    stopLocalAudioPlayback(null);
     metricClearMs.textContent = "-- ms";
     metricNavFirstMs.textContent = "-- ms";
     gpsReadout.textContent = "Heading --° · -- m/s";
@@ -1428,7 +1606,53 @@
     logEvent(`Hands-Free Voice toggled: ${handsFreeEnabled ? "ON" : "OFF"}`);
   });
 
+  function fallbackCopyText(text) {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "-9999px";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand("copy");
+    } catch (_) {}
+    document.body.removeChild(ta);
+  }
+
+  function flashCopiedState() {
+    if (!btnCopyLog || !btnCopyLogLabel) return;
+    btnCopyLog.classList.add("copied");
+    btnCopyLogLabel.textContent = "Copied ✓";
+    if (copyResetTimer) clearTimeout(copyResetTimer);
+    copyResetTimer = setTimeout(() => {
+      btnCopyLog.classList.remove("copied");
+      btnCopyLogLabel.textContent = "Copy";
+      copyResetTimer = null;
+    }, 1500);
+  }
+
+  if (btnCopyLog) {
+    btnCopyLog.addEventListener("click", () => {
+      const snapshot = logLines.join("\n");
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        navigator.clipboard.writeText(snapshot).then(
+          () => flashCopiedState(),
+          () => {
+            fallbackCopyText(snapshot);
+            flashCopiedState();
+          }
+        );
+      } else {
+        fallbackCopyText(snapshot);
+        flashCopiedState();
+      }
+    });
+  }
+
   btnClearLog.addEventListener("click", () => {
+    logLines.length = 0;
     eventLog.textContent = "";
   });
 

@@ -452,6 +452,7 @@ def test_walk_session_phase2_tick_narrates_preferred_poi_and_skips_excluded_temp
             await session.handle_message(StartMessage(route="chinatown"))
             # Finish intro so guide is idle and ready for POI storytelling
             guide.awaiting_turn_start = False
+            guide._model_turn_pending = False
             guide.turn_open = False
             guide.playback_ends_at = 0.0
 
@@ -535,9 +536,11 @@ def test_hands_free_voice_barge_in_and_places_micro_context() -> None:
 
         # 4. Silent Places micro-context injection when idle uses turn_complete=False
         guide.turn_open = False
+        guide._model_turn_pending = False
         guide.awaiting_turn_start = False
         guide.discard_superseded_turn = False
         guide._user_speech_active = False
+        guide._qa_open = False
         before_count = len(fake_live.client_contents)
         await guide.update_location_context("Current location: Pagoda Street\n- Maxwell Food Centre")
         assert len(fake_live.client_contents) == before_count + 1
@@ -680,7 +683,7 @@ def test_client_voice_barge_in_control_and_vad_signal_interrupt_playback() -> No
 
 
 def test_repeated_hands_free_barge_in_produces_audible_qa_across_epochs_1_2_3() -> None:
-    """Verify epoch=1 -> 2 -> 3 repeated barge-in clears playback, flushes voice_end, and emits QA PCM."""
+    """Verify epoch=1 -> 2 -> 3 repeated barge-in clears playback, gates old turn until boundary, and emits QA PCM."""
 
     async def _run() -> None:
         emitted: list[ServerEvent] = []
@@ -722,10 +725,20 @@ def test_repeated_hands_free_barge_in_produces_audible_qa_across_epochs_1_2_3() 
             await asyncio.sleep(0.02)
             assert guide.epoch == 2
             utt_e2 = guide.utterance_id
+            assert guide.discard_superseded_turn is True
 
-            # Browser detects end of user question -> sends voice_end -> flushes audio_stream_end=True
+            # Client voice_end must NOT prematurely clear discard gate or send audio_stream_end
             await session.handle_message(ControlMessage(action="voice_end"))
-            assert any(req.get("audio_stream_end") is True for req in fake_live.realtime_inputs)
+            assert not any(req.get("audio_stream_end") is True for req in fake_live.realtime_inputs)
+            assert guide.discard_superseded_turn is True
+
+            # Trailing epoch=1 audio MUST still be dropped until server sends interrupted/turn_complete
+            guide._handle_server_content(_make_server_content(pcm_bytes=b"\x88\x88" * 480))
+            await asyncio.sleep(0.02)
+            assert not any(isinstance(e, AudioEvent) and e.epoch == 2 for e in emitted)
+
+            # Server interrupts epoch=1 -> discard gate closes cleanly
+            guide._handle_server_content(_make_server_content(interrupted=True))
             assert guide.discard_superseded_turn is False
 
             # Gemini Live streams audible QA reply in epoch=2
@@ -738,6 +751,20 @@ def test_repeated_hands_free_barge_in_produces_audible_qa_across_epochs_1_2_3() 
             await asyncio.sleep(0.02)
             e2_audio = [e for e in emitted if isinstance(e, AudioEvent) and e.epoch == 2 and e.utterance_id == utt_e2]
             assert len(e2_audio) == 1
+
+            # Late out-of-order input_transcription mid-QA answer MUST NOT trigger a second barge-in!
+            guide._handle_server_content(
+                SimpleNamespace(
+                    model_turn=None,
+                    input_transcription=SimpleNamespace(text=" nearby", finished=True),
+                    output_transcription=None,
+                    turn_complete=False,
+                    interrupted=False,
+                )
+            )
+            await asyncio.sleep(0.02)
+            assert guide.epoch == 2
+            assert guide.utterance_id == utt_e2
 
             # Barge-in #2 (epoch 2 -> 3) mid-QA reply!
             await session.handle_message(ControlMessage(action="voice_barge_in"))
@@ -755,8 +782,8 @@ def test_repeated_hands_free_barge_in_produces_audible_qa_across_epochs_1_2_3() 
             await asyncio.sleep(0.02)
             assert not any(isinstance(e, AudioEvent) and e.epoch == 3 for e in emitted)
 
-            # User finishes question #2 -> voice_end clears discard gate & flushes audio_stream_end
-            await session.handle_message(ControlMessage(action="voice_end"))
+            # Server interrupts epoch=2 -> discard gate closes cleanly
+            guide._handle_server_content(_make_server_content(interrupted=True))
             assert guide.discard_superseded_turn is False
 
             # Gemini Live streams audible QA reply in epoch=3!
@@ -772,6 +799,114 @@ def test_repeated_hands_free_barge_in_produces_audible_qa_across_epochs_1_2_3() 
             assert len(e3_audio) == 1
             assert guide.turn_open is False
             assert guide._user_speech_active is False
+            assert guide._qa_open is False
+        finally:
+            await session.close()
+
+    asyncio.run(_run())
+
+
+def test_finished_generation_unsolicited_turn_and_async_audio_clear_ordering() -> None:
+    """Verify finished-generation playback barge-in, watchdog non-cancellation, and AudioClear before ModeEvent/Firestore."""
+
+    async def _run() -> None:
+        emitted: list[ServerEvent] = []
+
+        async def capture(ev: ServerEvent) -> None:
+            emitted.append(ev)
+
+        class SlowStore(FirestoreStore):
+            def __init__(self) -> None:
+                super().__init__(use_firestore=False)
+                self.saved_payloads: list[dict] = []
+
+            async def save_checkpoint(self, checkpoint) -> None:
+                await asyncio.sleep(0.15)
+                payload = checkpoint.model_dump(mode="json")
+                if isinstance(payload.get("last_position"), dict):
+                    payload["last_position"].pop("wedge", None)
+                self.saved_payloads.append(payload)
+
+        guide = GuideSession(api_key="test-key")
+        fake_live = FakeLiveSession()
+
+        async def fake_connect() -> str:
+            guide._session = fake_live
+            guide.active_model = "gemini-4-live"
+            guide._running = True
+            return guide.active_model
+
+        guide.connect = fake_connect  # type: ignore[method-assign]
+
+        store = SlowStore()
+        session = WalkSession(
+            send_event=capture,
+            guide=guide,
+            places_client=PlacesClient(api_key=""),
+            state_store=store,
+            auto_start_sim=False,
+        )
+        try:
+            await session.handle_message(StartMessage(route="chinatown"))
+
+            # 1. Story finishes generating (turn_complete=True), but 4s of audio still buffered in browser
+            guide._handle_server_content(
+                _make_server_content(
+                    pcm_bytes=b"\x01\x02" * 48000,
+                    output_text="Welcome to Chinatown.",
+                    turn_complete=True,
+                )
+            )
+            await asyncio.sleep(0.02)
+            assert guide.turn_open is False
+            assert guide.epoch == 1
+
+            # Unsolicited Q&A answer arrives while browser still playing buffered story audio -> MUST bump epoch & clear first
+            guide._handle_server_content(
+                _make_server_content(
+                    pcm_bytes=b"\x05\x06" * 4800,
+                    output_text="Great coffee is right ahead on Pagoda Street.",
+                    turn_complete=True,
+                )
+            )
+            await asyncio.sleep(0.02)
+            assert guide.epoch == 2
+            clear_idx = next(
+                i for i, e in enumerate(emitted)
+                if getattr(e, "type", None) == "audio_clear" and e.epoch == 2
+            )
+            e2_audio_idx = next(
+                i for i, e in enumerate(emitted)
+                if isinstance(e, AudioEvent) and e.epoch == 2
+            )
+            assert clear_idx < e2_audio_idx
+
+            # 2. Enter NAVIGATION mode and barge in -> AudioClearEvent MUST hit WebSocket BEFORE ModeEvent (and without blocking on SlowStore)
+            await session.handle_message(ControlMessage(action="force_nav"))
+            await asyncio.sleep(0.02)
+            assert session.checkpoint.mode == AudioMode.NAVIGATION
+            nav_epoch = guide.epoch
+
+            emitted.clear()
+            t0 = asyncio.get_running_loop().time()
+            await session.handle_message(ControlMessage(action="voice_barge_in"))
+            await asyncio.sleep(0.03)
+            elapsed = asyncio.get_running_loop().time() - t0
+            assert elapsed < 0.12  # Must not block on 0.15s SlowStore
+
+            types_order = [getattr(e, "type", None) for e in emitted]
+            assert "audio_clear" in types_order and "mode" in types_order
+            assert types_order.index("audio_clear") < types_order.index("mode")
+            assert guide.epoch == nav_epoch + 1
+
+            # 3. Watchdog releases stuck flags cleanly WITHOUT calling send_client_content
+            cc_before = len(fake_live.client_contents)
+            guide._schedule_qa_watchdog(guide.epoch, guide.utterance_id, timeout_s=0.05)
+            await asyncio.sleep(0.1)
+            assert len(fake_live.client_contents) == cc_before
+            assert guide._qa_open is False
+            assert guide.turn_open is False
+            assert guide.discard_superseded_turn is False
         finally:
             await session.close()
 

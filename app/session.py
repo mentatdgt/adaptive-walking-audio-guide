@@ -32,6 +32,7 @@ from app.schemas import (
     MicAudioMessage,
     ModeEvent,
     NarrationKind,
+    NarrationStartEvent,
     NavEvent,
     PlacesClientProtocol,
     PlacesResultEvent,
@@ -282,6 +283,7 @@ class WalkSession:
         self._last_fix: PositionFix | None = None
         self._cached_pois: list[POI] = []
         self._query_counter: int = 0
+        self._save_tasks: set[asyncio.Task[None]] = set()
 
     async def close(self) -> None:
         """Tear down background tasks, save final checkpoint, and close Gemini Live + Places."""
@@ -292,7 +294,9 @@ class WalkSession:
         await self._stop_sim_loop()
 
         # Persist final session checkpoint before tearing down
-        await self._maybe_save_checkpoint()
+        if self._save_tasks:
+            await asyncio.gather(*list(self._save_tasks), return_exceptions=True)
+        await self._persist_checkpoint_now()
 
         await self.guide.close()
 
@@ -343,14 +347,27 @@ class WalkSession:
             return
         await self._send_event(event)
 
-    async def _maybe_save_checkpoint(self) -> None:
-        self.checkpoint.checkpoint_rev += 1
-        self.checkpoint.epoch = self.guide.epoch
+    async def _persist_checkpoint(self, snapshot: SessionCheckpoint) -> None:
         if self.state_store is not None:
             try:
-                await self.state_store.save_checkpoint(self.checkpoint)
+                await self.state_store.save_checkpoint(snapshot)
             except Exception:
                 logger.warning("Failed to save checkpoint to state_store", exc_info=True)
+
+    async def _persist_checkpoint_now(self) -> None:
+        self.checkpoint.checkpoint_rev += 1
+        self.checkpoint.epoch = self.guide.epoch
+        snapshot = self.checkpoint.model_copy(deep=True)
+        await self._persist_checkpoint(snapshot)
+
+    async def _maybe_save_checkpoint(self) -> None:
+        """Schedule non-blocking async checkpoint persistence off the audio/WS loop."""
+        self.checkpoint.checkpoint_rev += 1
+        self.checkpoint.epoch = self.guide.epoch
+        snapshot = self.checkpoint.model_copy(deep=True)
+        task = asyncio.create_task(self._persist_checkpoint(snapshot))
+        self._save_tasks.add(task)
+        task.add_done_callback(self._save_tasks.discard)
 
     async def _maybe_load_checkpoint(self, session_id: str) -> bool:
         if self.state_store is None:
@@ -468,6 +485,10 @@ class WalkSession:
             cue_text=cue_text,
             reason=reason,
         )
+        # If user speech barged in while nav_interrupt was awaiting upstream send,
+        # do NOT overwrite the newer epoch/QA turn with stale NAVIGATION state.
+        if epoch != self.guide.epoch or utt_id != self.guide.utterance_id:
+            return
         self._active_nav_epoch = epoch
         self._active_nav_utterance_id = utt_id
         self._nav_audio_started = False
@@ -519,19 +540,20 @@ class WalkSession:
             self._nav_audio_started = False
             if isinstance(self.guide, GuideSession):
                 epoch, _ = await self.guide.voice_barge_in(source="client_speech_onset")
+                self.checkpoint.epoch = epoch
             else:
                 epoch, _ = await self.guide.ptt_start()
-            self.checkpoint.epoch = epoch
-            if self.checkpoint.mode != AudioMode.STORYTELLING:
-                self.checkpoint.mode = AudioMode.STORYTELLING
-                await self._emit(
-                    ModeEvent(
-                        mode=AudioMode.STORYTELLING,
-                        reason="voice_barge_in",
-                        epoch=epoch,
+                self.checkpoint.epoch = epoch
+                if self.checkpoint.mode != AudioMode.STORYTELLING:
+                    self.checkpoint.mode = AudioMode.STORYTELLING
+                    await self._emit(
+                        ModeEvent(
+                            mode=AudioMode.STORYTELLING,
+                            reason="voice_barge_in",
+                            epoch=epoch,
+                        )
                     )
-                )
-                await self._maybe_save_checkpoint()
+                    await self._maybe_save_checkpoint()
 
         elif msg.action == "voice_end":
             if not self._connected:
@@ -737,14 +759,12 @@ class WalkSession:
         """Forward GuideSession events to the WebSocket and run session-level hooks."""
         try:
             async for event in self.guide.events():
-                # If natural hands-free voice barge-in clears audio while in manual NAVIGATION mode,
-                # return cleanly to STORYTELLING so the listener stays in control.
-                if (
-                    isinstance(event, AudioClearEvent)
-                    and event.reason == "voice_barge_in"
-                    and self.checkpoint.mode == AudioMode.NAVIGATION
-                ):
-                    await self._return_to_storytelling(reason="voice_barge_in")
+                # Never forward stale audio or turn events from a superseded epoch
+                if isinstance(
+                    event,
+                    (AudioEvent, NarrationStartEvent, TranscriptEvent, TurnCompleteEvent),
+                ) and event.epoch < self.guide.epoch:
+                    continue
 
                 # Mark nav audio as genuinely started as soon as first nav PCM arrives
                 if (
@@ -755,7 +775,16 @@ class WalkSession:
                 ):
                     self._nav_audio_started = True
 
+                # ALWAYS emit event (especially AudioClearEvent) to WebSocket FIRST
+                # before any mode transitions or background checkpoint saves!
                 await self._emit(event)
+
+                if (
+                    isinstance(event, AudioClearEvent)
+                    and event.reason == "voice_barge_in"
+                    and self.checkpoint.mode == AudioMode.NAVIGATION
+                ):
+                    await self._return_to_storytelling(reason="voice_barge_in")
 
                 # Voice Preference Hook on finalized user transcript
                 if isinstance(event, TranscriptEvent) and event.role == "user" and event.final:
@@ -907,7 +936,7 @@ class WalkSession:
         _ = nav_event  # Kept in signature for compatibility; never auto-interrupts
         self._last_fix = fix
         self.checkpoint.step = fix.step
-        self.checkpoint.last_position = fix.model_dump()
+        self.checkpoint.last_position = fix.model_dump(exclude={"wedge"})
 
         await self._emit(
             PositionEvent(
@@ -990,6 +1019,8 @@ class WalkSession:
         if (
             self._connected
             and self.checkpoint.mode == AudioMode.STORYTELLING
+            and not getattr(self.guide, "_qa_open", False)
+            and not getattr(self.guide, "_user_speech_active", False)
             and not self.guide.is_speaking_or_busy()
         ):
             selected = next((c for c in candidates if c.selected), None)

@@ -775,13 +775,27 @@ html, body {
   color: var(--text-muted);
 }
 
+.log-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
 .btn-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   background: none;
   border: none;
+  padding: 2px 4px;
   color: #93c5fd;
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
+}
+
+.btn-link.copied {
+  color: var(--story-accent);
 }
 
 .event-log {

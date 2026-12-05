@@ -69,6 +69,8 @@ class FirestoreStore:
     async def save_checkpoint(self, checkpoint: SessionCheckpoint) -> None:
         """Persist checkpoint to Firestore, falling back cleanly to memory on error."""
         payload = checkpoint.model_dump(mode="json")
+        if isinstance(payload.get("last_position"), dict):
+            payload["last_position"].pop("wedge", None)
         self._memory_fallback[checkpoint.session_id] = payload
 
         client = self._ensure_client()
