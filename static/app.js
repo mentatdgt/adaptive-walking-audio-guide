@@ -115,7 +115,7 @@
   const VAD_WINDOW_FRAMES = 8; // 8 * 20 ms = 160 ms sliding window
   const VAD_DUCK_HITS = 3;
   const VAD_ONSET_HITS = 5;
-  const SPEECH_END_SILENCE_MS = 1000;
+  const SPEECH_END_SILENCE_MS = 650;
   const BARGE_IN_COOLDOWN_MS = 500;
   const FIRST_AUDIO_GRACE_MS = 250;
   let noiseFloorRms = 0.005;
@@ -854,18 +854,34 @@
   }
 
   function triggerLocalHandsFreeBargeIn(rms) {
-    // Gemini Live's Server VAD is the single authority for epoch bumps & audio_clear.
-    // Locally duck guide playback for instant responsiveness without risking split-brain discards.
+    // Immediately stop local playback (0.0 dB speaker bleed in ~0.1 ms) so Gemini's
+    // native Server VAD hears clean echo-free speech and owns server epoch/discard_superseded_turn.
     const nowMs = performance.now();
     if (nowMs - lastBargeInAt < BARGE_IN_COOLDOWN_MS) return;
     lastBargeInAt = nowMs;
     vadHitWindow.length = 0;
     speechSilenceAccumMs = 0;
     handsFreeUserSpeaking = true;
-    applyPreOnsetDuck(900);
-    setCompanionActivity("LISTENING", "Listening (server VAD active)");
+    bargeInBlockedEpoch = currentEpoch;
+
+    // 1.5s fail-safe reset if server VAD did not treat it as speech
+    clearBargeInBlockTimer();
+    bargeInBlockTimer = setTimeout(() => {
+      bargeInBlockTimer = null;
+      if (bargeInBlockedEpoch !== -1) {
+        logEvent(`bargeInBlockedEpoch=${bargeInBlockedEpoch} 1.5s fail-safe reset`);
+        bargeInBlockedEpoch = -1;
+        clearDuckState(true);
+      }
+    }, 1500);
+
+    const clearMs = stopLocalAudioPlayback(null);
+    const clearRounded = Math.max(0, Math.round(clearMs * 10) / 10);
+    metricClearMs.textContent = `${clearRounded} ms`;
+    setCompanionActivity("LISTENING", "Hands-free voice detected");
+    userCaptionText.textContent = "Listening...";
     logEvent(
-      `hands-free speech onset (rms=${rms.toFixed(3)}, floor=${noiseFloorRms.toFixed(3)}) -> local duck (awaiting server VAD clear)`
+      `hands-free speech onset (rms=${rms.toFixed(3)}, floor=${noiseFloorRms.toFixed(3)}) -> local clear=${clearRounded}ms, blocking epoch<=${bargeInBlockedEpoch} (server VAD owns turn)`
     );
   }
 
@@ -1125,8 +1141,8 @@
     const rms = computeRms(frame320);
     const nowMs = performance.now();
     const inGrace = nowMs < firstAudioGraceUntilMs;
-    const startThreshold = Math.max(0.015, noiseFloorRms * 3.0);
-    const endThreshold = Math.max(0.012, noiseFloorRms * 1.8);
+    const startThreshold = Math.max(0.032, noiseFloorRms * 3.0);
+    const endThreshold = Math.max(0.018, noiseFloorRms * 1.8);
 
     // Freeze noise floor whenever user is speaking or guide audio is playing
     if (!handsFreeUserSpeaking && activeSources.size === 0 && !inGrace) {
@@ -1240,16 +1256,11 @@
           noiseSuppression: true,
           autoGainControl: true,
           channelCount: 1,
-          sampleRate: IN_SAMPLE_RATE,
         },
       });
 
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      try {
-        micCtx = new AudioCtx({ sampleRate: IN_SAMPLE_RATE });
-      } catch (_) {
-        micCtx = new AudioCtx();
-      }
+      micCtx = new AudioCtx();
       if (micCtx.state === "suspended") {
         await micCtx.resume();
       }
