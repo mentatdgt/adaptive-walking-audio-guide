@@ -444,13 +444,21 @@ def test_walk_session_orchestrator_idempotent_start_nav_return_and_preference() 
             assert session.checkpoint.run_id == first_run_id
             assert len(fake_live.client_contents) == 1  # No duplicate intro
 
-            # 2. force_nav switches to NAVIGATION and returns to STORYTELLING on drained
+            # 2. force_nav switches to NAVIGATION and returns to STORYTELLING after audio starts & drains
             await session.handle_message(ControlMessage(action="force_nav"))
             await asyncio.sleep(0.02)
             assert session.checkpoint.mode == AudioMode.NAVIGATION
             nav_epoch = session.guide.epoch
             nav_utt = session.guide.utterance_id
 
+            await session.handle_message(
+                PlaybackMessage(
+                    epoch=nav_epoch,
+                    utterance_id=nav_utt,
+                    state=PlaybackState.started,
+                    client_ms=250,
+                )
+            )
             await session.handle_message(
                 PlaybackMessage(
                     epoch=nav_epoch,

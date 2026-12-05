@@ -1,0 +1,492 @@
+"""Phase 2 core test suite: simulator, vector engine, Places client, Firestore fallback, and barge-in race fix."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import httpx
+import pytest
+
+ROOT_DIR = str(Path(__file__).resolve().parent.parent)
+if ROOT_DIR not in sys.path:
+    sys.path.insert(0, ROOT_DIR)
+
+from app.firestore_store import FirestoreStore
+from app.gemini_live import GuideSession
+from app.places_client import PlacesClient
+from app.schemas import (
+    PLACES_FIELD_MASK,
+    PLACES_INCLUDED_TYPES,
+    PLACES_QUERY_DISPLACEMENT_M,
+    TOTAL_STEPS,
+    WEDGE_HALF_ANGLE_DEG,
+    WEDGE_REACH_M,
+    AudioEvent,
+    AudioMode,
+    ControlMessage,
+    ModeEvent,
+    NarrationStartEvent,
+    PlacesClientProtocol,
+    PlacesResultEvent,
+    PlacesStatus,
+    PlaybackMessage,
+    PlaybackState,
+    POI,
+    PositionFix,
+    PreferenceUpdatedEvent,
+    ServerEvent,
+    SessionCheckpoint,
+    SimState,
+    StartMessage,
+    StateStoreProtocol,
+    TurnCompleteEvent,
+    UserPreference,
+    VectorEngineProtocol,
+)
+from app.session import WalkSession
+from app.simulator import ChinatownSimulator
+from app.vector_engine import VectorEngine, destination_point, haversine_m
+
+
+class FakeLiveSession:
+    def __init__(self) -> None:
+        self.client_contents: list[dict[str, Any]] = []
+        self.realtime_inputs: list[dict[str, Any]] = []
+
+    async def send_client_content(self, **kwargs: Any) -> None:
+        self.client_contents.append(kwargs)
+
+    async def send_realtime_input(self, **kwargs: Any) -> None:
+        self.realtime_inputs.append(kwargs)
+
+
+def _make_server_content(
+    *,
+    pcm_bytes: bytes | None = None,
+    output_text: str | None = None,
+    turn_complete: bool = False,
+    interrupted: bool = False,
+) -> SimpleNamespace:
+    model_turn = None
+    if pcm_bytes is not None:
+        model_turn = SimpleNamespace(
+            parts=[SimpleNamespace(inline_data=SimpleNamespace(data=pcm_bytes))]
+        )
+    output_tx = SimpleNamespace(text=output_text, finished=turn_complete) if output_text else None
+    return SimpleNamespace(
+        model_turn=model_turn,
+        output_transcription=output_tx,
+        input_transcription=None,
+        turn_complete=turn_complete,
+        interrupted=interrupted,
+    )
+
+
+def test_simulator_24_steps_and_nav_checkpoints() -> None:
+    sim = ChinatownSimulator()
+    assert sim.total_steps == TOTAL_STEPS == 24
+    assert sim.state == SimState.idle
+
+    assert sim.play() == SimState.playing
+    nav_steps: list[int] = []
+    fixes: list[PositionFix] = []
+
+    for expected_step in range(1, TOTAL_STEPS + 1):
+        fix, nav_ev = sim.step_next()
+        fixes.append(fix)
+        assert fix.step == expected_step
+        assert fix.total_steps == 24
+        assert len(fix.wedge) >= 6
+        assert fix.wedge[0] == fix.wedge[-1]  # closed polygon
+        assert 0.0 <= fix.heading_deg < 360.0
+        assert fix.speed_mps > 0.0
+        if nav_ev is not None:
+            nav_steps.append(nav_ev.step)
+
+    assert sim.state == SimState.finished
+    assert 10 in nav_steps  # Sago Street crossing
+    assert 19 in nav_steps  # Maxwell junction turn
+
+    # Route starts near Pagoda St and ends near Maxwell Food Centre
+    assert haversine_m(fixes[0].lat, fixes[0].lon, 1.28358, 103.84395) < 5.0
+    assert haversine_m(fixes[-1].lat, fixes[-1].lon, 1.28042, 103.84472) < 5.0
+
+    # Pause & reset controls
+    sim.play()
+    assert sim.step == 0
+    assert sim.pause() == SimState.paused
+    assert sim.reset() == SimState.idle
+    assert sim.step == 0
+
+
+def test_vector_engine_wedge_displacement_and_preference_filtering() -> None:
+    engine = VectorEngine()
+    assert isinstance(engine, VectorEngineProtocol)
+
+    origin_lat, origin_lon = 1.28160, 103.84460
+    heading = 180.0  # Due South along South Bridge Rd
+
+    wedge = engine.compute_wedge_polygon(
+        origin_lat, origin_lon, heading, reach_m=WEDGE_REACH_M, half_angle_deg=WEDGE_HALF_ANGLE_DEG
+    )
+    assert len(wedge) >= 6
+    assert wedge[0] == wedge[-1]
+
+    # Verify outer arc vertices are ~60m away
+    mid_arc = wedge[len(wedge) // 2]
+    assert abs(haversine_m(origin_lat, origin_lon, mid_arc[0], mid_arc[1]) - WEDGE_REACH_M) < 2.0
+
+    fix_a = PositionFix(
+        step=1, total_steps=24, segment=0, lat=origin_lat, lon=origin_lon,
+        heading_deg=heading, speed_mps=1.3, wedge=wedge,
+    )
+    assert engine.should_query(fix_a, None) is True
+
+    # 20m straight -> no query yet
+    lat_20, lon_20 = destination_point(origin_lat, origin_lon, heading, 20.0)
+    fix_20 = fix_a.model_copy(update={"step": 2, "lat": lat_20, "lon": lon_20})
+    assert engine.should_query(fix_20, fix_a) is False
+
+    # 46m displacement (>= 45.0m) -> triggers query
+    lat_46, lon_46 = destination_point(origin_lat, origin_lon, heading, PLACES_QUERY_DISPLACEMENT_M + 1.0)
+    fix_46 = fix_a.model_copy(update={"step": 3, "lat": lat_46, "lon": lon_46})
+    assert engine.should_query(fix_46, fix_a) is True
+
+    # 12m move + 60 deg turn (> 45 deg after >= 10m) -> triggers query
+    lat_12, lon_12 = destination_point(origin_lat, origin_lon, heading, 12.0)
+    fix_turn = fix_a.model_copy(update={"step": 4, "lat": lat_12, "lon": lon_12, "heading_deg": 240.0})
+    assert engine.should_query(fix_turn, fix_a) is True
+
+    # Preference filtering: skip Buddha Tooth Relic Temple, prioritize Maxwell Food Centre
+    temple_lat, temple_lon = destination_point(origin_lat, origin_lon, 175.0, 25.0)
+    food_lat, food_lon = destination_point(origin_lat, origin_lon, 185.0, 42.0)
+    behind_lat, behind_lon = destination_point(origin_lat, origin_lon, 0.0, 20.0)
+
+    pois = [
+        POI(
+            id="poi_temple",
+            name="Buddha Tooth Relic Temple",
+            lat=temple_lat,
+            lon=temple_lon,
+            types=["buddhist_temple", "museum"],
+        ),
+        POI(
+            id="poi_food",
+            name="Maxwell Food Centre",
+            lat=food_lat,
+            lon=food_lon,
+            types=["food_court", "market"],
+        ),
+        POI(
+            id="poi_behind",
+            name="Behind Walker Shop",
+            lat=behind_lat,
+            lon=behind_lon,
+            types=["tourist_attraction"],
+        ),
+    ]
+    pref = UserPreference(
+        excluded_categories=["hindu_temple", "buddhist_temple", "shinto_shrine"],
+        preferred_categories=["food_court", "market"],
+        summary="Prefer: food_court, market; Skip: hindu_temple, buddhist_temple, shinto_shrine",
+    )
+
+    candidates = engine.filter_in_wedge(fix_a, pois, mentioned_ids=set(), preference=pref)
+    by_id = {c.id: c for c in candidates}
+
+    assert by_id["poi_temple"].in_wedge is True
+    assert by_id["poi_temple"].excluded_by_preference is True
+    assert by_id["poi_temple"].selected is False
+
+    assert by_id["poi_food"].in_wedge is True
+    assert by_id["poi_food"].excluded_by_preference is False
+    assert by_id["poi_food"].selected is True
+
+    assert by_id["poi_behind"].in_wedge is False
+    assert by_id["poi_behind"].selected is False
+
+
+def test_places_client_statuses_and_strict_headers() -> None:
+    async def _run() -> None:
+        # 1. Missing API key returns empty cleanly
+        no_key_client = PlacesClient(api_key="")
+        assert isinstance(no_key_client, PlacesClientProtocol)
+        status, latency_ms, pois = await no_key_client.search_nearby(1.282, 103.844)
+        assert status == PlacesStatus.empty
+        assert latency_ms == 0
+        assert pois == []
+
+        captured_request: dict[str, Any] = {}
+
+        # 2. HTTP 200 ok with strict header/body compliance
+        def handler_ok(request: httpx.Request) -> httpx.Response:
+            captured_request["headers"] = dict(request.headers)
+            captured_request["body"] = json.loads(request.content.decode("utf-8"))
+            return httpx.Response(
+                200,
+                json={
+                    "places": [
+                        {
+                            "id": "ChIJ_maxwell",
+                            "displayName": {"text": "Maxwell Food Centre"},
+                            "location": {"latitude": 1.28034, "longitude": 103.84481},
+                            "types": ["food_court", "market"],
+                            "primaryTypeDisplayName": {"text": "Food Court"},
+                        }
+                    ]
+                },
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler_ok)) as mock_http:
+            client = PlacesClient(api_key="dummy-places-key", http_client=mock_http)
+            status, latency_ms, pois = await client.search_nearby(1.2805, 103.8447)
+
+        assert status == PlacesStatus.ok
+        assert latency_ms >= 0
+        assert len(pois) == 1
+        assert pois[0].name == "Maxwell Food Centre"
+        assert captured_request["headers"]["x-goog-fieldmask"] == PLACES_FIELD_MASK
+        assert "editorialSummary" not in captured_request["headers"]["x-goog-fieldmask"]
+        assert captured_request["body"]["includedTypes"] == PLACES_INCLUDED_TYPES
+        assert "place_of_worship" not in captured_request["body"]["includedTypes"]
+
+        # 3. HTTP 200 empty
+        def handler_empty(_: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler_empty)) as mock_http:
+            status, _, pois = await PlacesClient(api_key="k", http_client=mock_http).search_nearby(1.28, 103.84)
+            assert status == PlacesStatus.empty
+            assert pois == []
+
+        # 4. Timeout
+        def handler_timeout(request: httpx.Request) -> httpx.Response:
+            raise httpx.ReadTimeout("timed out", request=request)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler_timeout)) as mock_http:
+            status, _, pois = await PlacesClient(api_key="k", http_client=mock_http).search_nearby(1.28, 103.84)
+            assert status == PlacesStatus.timeout
+            assert pois == []
+
+        # 5. HTTP 500 error
+        def handler_err(_: httpx.Request) -> httpx.Response:
+            return httpx.Response(500, text="internal error")
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler_err)) as mock_http:
+            status, _, pois = await PlacesClient(api_key="k", http_client=mock_http).search_nearby(1.28, 103.84)
+            assert status == PlacesStatus.error
+            assert pois == []
+
+    asyncio.run(_run())
+
+
+def test_firestore_store_memory_fallback_roundtrip() -> None:
+    async def _run() -> None:
+        store = FirestoreStore(use_firestore=False)
+        assert isinstance(store, StateStoreProtocol)
+
+        ckpt = SessionCheckpoint(
+            session_id="sess_test_123",
+            run_id="run_abc",
+            checkpoint_rev=3,
+            route="chinatown",
+            step=10,
+            epoch=2,
+            mode=AudioMode.NAVIGATION,
+            mentioned_poi_ids=["poi_1"],
+            preference=UserPreference(
+                excluded_categories=["buddhist_temple"],
+                preferred_categories=["food_court"],
+                summary="Prefer: food_court; Skip: buddhist_temple",
+            ),
+        )
+        await store.save_checkpoint(ckpt)
+        loaded = await store.load_checkpoint("sess_test_123")
+        assert loaded is not None
+        assert loaded.step == 10
+        assert loaded.mode == AudioMode.NAVIGATION
+        assert loaded.preference.preferred_categories == ["food_court"]
+        assert await store.load_checkpoint("does_not_exist") is None
+
+    asyncio.run(_run())
+
+
+def test_superseded_turn_stray_zero_ms_turn_complete_never_triggers_premature_nav_drained() -> None:
+    """Reproduces the live race: force_nav at epoch=2 followed 10ms later by a stray 0ms turn_complete."""
+
+    async def _run() -> None:
+        emitted: list[ServerEvent] = []
+
+        async def capture(ev: ServerEvent) -> None:
+            emitted.append(ev)
+
+        guide = GuideSession(api_key="test-key")
+        fake_live = FakeLiveSession()
+
+        async def fake_connect() -> str:
+            guide._session = fake_live
+            guide.active_model = "gemini-4-live"
+            guide._running = True
+            return guide.active_model
+
+        guide.connect = fake_connect  # type: ignore[method-assign]
+
+        session = WalkSession(
+            send_event=capture,
+            guide=guide,
+            places_client=PlacesClient(api_key=""),
+            state_store=FirestoreStore(use_firestore=False),
+            auto_start_sim=False,
+        )
+        try:
+            await session.handle_message(StartMessage(route="chinatown"))
+            # Intro begins speaking (turn_open becomes True)
+            guide._handle_server_content(
+                _make_server_content(pcm_bytes=b"\x01\x02" * 480, output_text="Welcome to Chinatown...")
+            )
+            await asyncio.sleep(0.02)
+            assert guide.turn_open is True
+
+            # Click force_nav at epoch=2!
+            await session.handle_message(ControlMessage(action="force_nav"))
+            await asyncio.sleep(0.02)
+            assert session.checkpoint.mode == AudioMode.NAVIGATION
+            nav_epoch = guide.epoch
+            nav_utt = guide.utterance_id
+            assert nav_epoch == 2
+
+            # Frame 1 from old superseded turn: interrupted=True (clears discard_superseded_turn)
+            guide._handle_server_content(_make_server_content(interrupted=True))
+            # Frame 2 (10 ms later) from old superseded turn: stray empty turn_complete (audio=0ms)!
+            guide._handle_server_content(_make_server_content(turn_complete=True))
+            await asyncio.sleep(0.02)
+
+            # Assert ZERO stray TurnCompleteEvent(audio_ms=0) was emitted for nav_utt
+            nav_turn_completes = [
+                e for e in emitted
+                if isinstance(e, TurnCompleteEvent) and e.utterance_id == nav_utt
+            ]
+            assert nav_turn_completes == []
+            assert session.checkpoint.mode == AudioMode.NAVIGATION
+
+            # Even if a client prematurely sent playback: drained before audio started, stay in NAVIGATION!
+            await session.handle_message(
+                PlaybackMessage(
+                    epoch=nav_epoch,
+                    utterance_id=nav_utt,
+                    state=PlaybackState.drained,
+                    client_ms=10,
+                )
+            )
+            assert session.checkpoint.mode == AudioMode.NAVIGATION
+
+            # Now real nav PCM arrives (e.g., 4890 ms worth) and completes!
+            guide._handle_server_content(
+                _make_server_content(
+                    pcm_bytes=b"\x05\x06" * 2400,
+                    output_text="Crossing ahead at Sago Street. Pause and check for turning traffic.",
+                    turn_complete=True,
+                )
+            )
+            await asyncio.sleep(0.02)
+
+            nav_audio = [
+                e for e in emitted
+                if isinstance(e, AudioEvent) and e.epoch == nav_epoch and e.utterance_id == nav_utt
+            ]
+            assert len(nav_audio) == 1
+            assert session.checkpoint.mode == AudioMode.NAVIGATION  # still playing in browser
+
+            # Browser reports playback: drained AFTER real audio played -> now transitions cleanly!
+            await session.handle_message(
+                PlaybackMessage(
+                    epoch=nav_epoch,
+                    utterance_id=nav_utt,
+                    state=PlaybackState.drained,
+                    client_ms=4890,
+                )
+            )
+            assert session.checkpoint.mode == AudioMode.STORYTELLING
+            mode_reasons = [e.reason for e in emitted if isinstance(e, ModeEvent)]
+            assert mode_reasons[-1] == "nav_drained"
+        finally:
+            await session.close()
+
+    asyncio.run(_run())
+
+
+def test_walk_session_phase2_tick_narrates_preferred_poi_and_skips_excluded_temple() -> None:
+    async def _run() -> None:
+        emitted: list[ServerEvent] = []
+
+        async def capture(ev: ServerEvent) -> None:
+            emitted.append(ev)
+
+        guide = GuideSession(api_key="test-key")
+        fake_live = FakeLiveSession()
+
+        async def fake_connect() -> str:
+            guide._session = fake_live
+            guide.active_model = "gemini-4-live"
+            guide._running = True
+            return guide.active_model
+
+        guide.connect = fake_connect  # type: ignore[method-assign]
+
+        store = FirestoreStore(use_firestore=False)
+        session = WalkSession(
+            send_event=capture,
+            guide=guide,
+            places_client=PlacesClient(api_key=""),
+            state_store=store,
+            auto_start_sim=False,
+        )
+        try:
+            await session.handle_message(StartMessage(route="chinatown"))
+            # Finish intro so guide is idle and ready for POI storytelling
+            guide.awaiting_turn_start = False
+            guide.turn_open = False
+            guide.playback_ends_at = 0.0
+
+            # Set preference: skip temples, prefer food
+            session.checkpoint.preference = UserPreference(
+                excluded_categories=["hindu_temple", "buddhist_temple", "shinto_shrine"],
+                preferred_categories=["food_court", "market"],
+                summary="Prefer: food_court, market; Skip: temples",
+            )
+
+            # Place walker right outside Maxwell Food Centre heading toward it
+            fix = PositionFix(
+                step=22,
+                total_steps=24,
+                segment=3,
+                lat=1.28060,
+                lon=103.84460,
+                heading_deg=140.0,
+                speed_mps=1.3,
+                wedge=session.vector_engine.compute_wedge_polygon(1.28060, 103.84460, 140.0),
+            )
+            candidates = await session.on_position_fix(fix)
+            await asyncio.sleep(0.02)
+
+            assert any(c.name == "Maxwell Food Centre" and c.selected for c in candidates)
+            assert "fallback_maxwell_food_centre" in session.checkpoint.mentioned_poi_ids
+            assert any(isinstance(e, PlacesResultEvent) for e in emitted)
+            assert any(
+                isinstance(e, NarrationStartEvent) and e.poi_id == "fallback_maxwell_food_centre"
+                for e in emitted
+            )
+
+            # Checkpoint persisted in state_store
+            saved = await store.load_checkpoint(session.checkpoint.session_id)
+            assert saved is not None
+            assert "fallback_maxwell_food_centre" in saved.mentioned_poi_ids
+        finally:
+            await session.close()
+
+    asyncio.run(_run())

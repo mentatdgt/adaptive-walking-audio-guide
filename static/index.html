@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Adaptive Walking Audio Guide — Phase 1 Audio Proof</title>
+  <title>Adaptive Walking Audio Guide — Chinatown Live Telemetry</title>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
@@ -12,97 +12,146 @@
       <div class="mode-left">
         <span class="mode-dot" id="modeDot"></span>
         <span class="mode-label" id="modeLabel">STORYTELLING</span>
-        <span class="mode-reason" id="modeReason">Ready to start</span>
+        <span class="mode-reason" id="modeReason">Chinatown, Singapore · Ready</span>
       </div>
       <div class="mode-right">
+        <span class="pill" id="stepPill">Step 0 / 24</span>
         <span class="pill" id="connPill">DISCONNECTED</span>
         <span class="pill pill-model" id="modelPill">model: --</span>
       </div>
     </div>
   </header>
 
-  <main class="container">
-    <section class="hero-header">
-      <div>
-        <h1>Adaptive Walking Audio Guide</h1>
-        <p class="subtitle">Phase 1 Audio-Interrupt, Epoch Gating &amp; Push-to-Talk Proof · Chinatown, Singapore</p>
-      </div>
-      <div class="mic-status" id="micStatus">Mic: Not requested</div>
-    </section>
-
-    <section class="controls-grid" aria-label="Session Controls">
-      <button id="btnStart" class="btn btn-primary" type="button">
-        <span class="btn-title">Start Audio Test</span>
-        <span class="btn-sub">Unlock 24 kHz audio + mic + Chinatown intro</span>
-      </button>
-
-      <button id="btnNav" class="btn btn-danger" type="button" disabled>
-        <span class="btn-title">Trigger Navigation Interrupt</span>
-        <span class="btn-sub">Immediate barge-in · Sago Street crossing cue</span>
-      </button>
-
-      <button id="btnPtt" class="btn btn-ptt" type="button" disabled>
-        <span class="btn-title">Hold to Talk (PTT)</span>
-        <span class="btn-sub">Try: &ldquo;I&rsquo;ve seen enough temples. Tell me about food instead.&rdquo;</span>
-      </button>
-
-      <button id="btnReset" class="btn btn-neutral" type="button" disabled>
-        <span class="btn-title">Reset</span>
-        <span class="btn-sub">Mint fresh run_id + bump epoch</span>
-      </button>
-    </section>
-
-    <section class="telemetry-grid" aria-label="Live Telemetry">
-      <div class="card">
-        <div class="card-label">Browser Audio Clear</div>
-        <div class="card-metric" id="metricClearMs">-- ms</div>
-        <div class="card-hint"><code>audio_clear</code> received &rarr; local stop</div>
-      </div>
-
-      <div class="card">
-        <div class="card-label">Interrupt &rarr; First Nav Audio</div>
-        <div class="card-metric" id="metricNavFirstMs">-- ms</div>
-        <div class="card-hint"><code>force_nav</code> click &rarr; first nav PCM scheduled</div>
-      </div>
-
-      <div class="card">
-        <div class="card-label">Epoch / Utterance</div>
-        <div class="card-metric card-metric-sm">
-          <span>Epoch <strong id="telemetryEpoch">0</strong></span>
-          <span class="sep">&middot;</span>
-          <code id="telemetryUtterance">--</code>
+  <main class="workspace">
+    <!-- Left Split Pane: Live Chinatown Map + Directional Wedge + POI States -->
+    <section class="map-pane" aria-label="Chinatown Live Vector Map">
+      <div class="pane-header">
+        <div>
+          <h1>Adaptive Walking Audio Guide</h1>
+          <p class="subtitle">Chinatown, Singapore · 60 m / &plusmn;35&deg; Forward Vector Buffer</p>
         </div>
-        <div class="card-hint">Run: <code id="telemetryRun">--</code></div>
+        <div class="gps-readout" id="gpsReadout">Heading --° · -- m/s</div>
       </div>
 
-      <div class="card">
-        <div class="card-label">User Preference</div>
-        <div class="pref-badge" id="prefBadge">Default (all Chinatown POIs)</div>
-        <div class="card-hint" id="prefTrigger">Say a preference via PTT to adapt live</div>
+      <div class="step-progress-wrap">
+        <div class="step-progress-meta">
+          <span id="simStateLabel">State: idle</span>
+          <span id="stepDetailLabel">Step 0 / 24 · Pagoda St &rarr; Maxwell Food Centre</span>
+        </div>
+        <div class="step-progress-track">
+          <div id="stepProgressBar" class="step-progress-fill" style="width: 0%"></div>
+        </div>
+      </div>
+
+      <div class="map-stage">
+        <div id="googleMap" class="google-map"></div>
+        <canvas id="mapFallback" class="map-fallback" aria-label="Fallback Vector Radar"></canvas>
+        <div id="mapStatusBadge" class="map-status-badge">Loading map config...</div>
+      </div>
+
+      <div class="map-legend" aria-label="POI Marker Legend">
+        <span class="legend-item"><i class="dot dot-active"></i>Active / Selected</span>
+        <span class="legend-item"><i class="dot dot-in-wedge"></i>Inside Wedge</span>
+        <span class="legend-item"><i class="dot dot-visited"></i>Visited</span>
+        <span class="legend-item"><i class="dot dot-skipped"></i>Skipped (Pref)</span>
+        <span class="legend-item"><i class="dot dot-outside"></i>Outside Wedge</span>
+      </div>
+
+      <div class="candidates-panel" aria-label="Vector and Places Candidates">
+        <div class="candidates-header">
+          <span>Vector &amp; Places Candidates</span>
+          <span id="placesMeta" class="places-meta">Places: waiting...</span>
+        </div>
+        <div id="candidatesList" class="candidates-list">
+          <div class="candidate-empty">Click &ldquo;Play Walk&rdquo; to begin scanning Chinatown landmarks ahead.</div>
+        </div>
       </div>
     </section>
 
-    <section class="captions-panel" aria-label="Live Captions">
-      <div class="captions-header">
-        <span>Live Cumulative Captions</span>
-        <span class="captions-meta" id="narrationLabel">Idle</span>
-      </div>
-      <div class="caption-block caption-user" id="userCaptionBlock">
-        <div class="speaker-tag speaker-you">YOU</div>
-        <div class="caption-text" id="userCaptionText">Hold &ldquo;Hold to Talk (PTT)&rdquo; to speak to the guide.</div>
-      </div>
-      <div class="caption-block caption-model" id="modelCaptionBlock">
-        <div class="speaker-tag speaker-guide">GUIDE</div>
-        <div class="caption-text" id="modelCaptionText">Click &ldquo;Start Audio Test&rdquo; to hear the live Chinatown opening narration.</div>
-      </div>
-    </section>
+    <!-- Right Split Pane: Audio Controls, Latency Telemetry, Preference & Live Captions -->
+    <section class="telemetry-pane" aria-label="Audio Controls and Live Captions">
+      <div class="controls-bar">
+        <button id="btnPlay" class="btn btn-primary" type="button">
+          <span class="btn-title">Play Walk</span>
+          <span class="btn-sub">Start / Resume 24-step walk + audio</span>
+        </button>
 
-    <section class="log-panel" aria-label="Wire Event Log">
-      <div class="log-header">
-        <span>Wire Protocol Telemetry</span>
-        <button id="btnClearLog" class="btn-link" type="button">Clear log</button>
+        <button id="btnPause" class="btn btn-neutral" type="button" disabled>
+          <span class="btn-title">Pause</span>
+          <span class="btn-sub">Hold GPS step</span>
+        </button>
+
+        <button id="btnNav" class="btn btn-danger" type="button" disabled>
+          <span class="btn-title">Trigger Nav Interrupt</span>
+          <span class="btn-sub">Instant barge-in cue</span>
+        </button>
+
+        <button id="btnReset" class="btn btn-neutral" type="button" disabled>
+          <span class="btn-title">Reset</span>
+          <span class="btn-sub">Fresh run + epoch</span>
+        </button>
       </div>
-      <pre id="eventLog" class="event-log"></pre>
+
+      <div class="ptt-row">
+        <button id="btnPtt" class="btn btn-ptt" type="button" disabled>
+          <span class="btn-title">Hold to Talk (PTT)</span>
+          <span class="btn-sub">Try: &ldquo;I&rsquo;ve seen enough temples. Tell me about food instead.&rdquo;</span>
+        </button>
+        <div class="mic-status" id="micStatus">Mic: Not requested</div>
+      </div>
+
+      <div class="metrics-grid" aria-label="Latency and Session Telemetry">
+        <div class="card">
+          <div class="card-label">Browser Audio Clear</div>
+          <div class="card-metric" id="metricClearMs">-- ms</div>
+          <div class="card-hint"><code>audio_clear</code> &rarr; local stop</div>
+        </div>
+
+        <div class="card">
+          <div class="card-label">Interrupt &rarr; First Nav Audio</div>
+          <div class="card-metric" id="metricNavFirstMs">-- ms</div>
+          <div class="card-hint"><code>force_nav</code> &rarr; first nav PCM</div>
+        </div>
+
+        <div class="card">
+          <div class="card-label">Epoch / Utterance</div>
+          <div class="card-metric card-metric-sm">
+            <span>E<strong id="telemetryEpoch">0</strong></span>
+            <span class="sep">&middot;</span>
+            <code id="telemetryUtterance">--</code>
+          </div>
+          <div class="card-hint">Run: <code id="telemetryRun">--</code></div>
+        </div>
+
+        <div class="card">
+          <div class="card-label">User Preference</div>
+          <div class="pref-badge" id="prefBadge">Default (all Chinatown POIs)</div>
+          <div class="card-hint" id="prefTrigger">Speak via PTT to adapt live</div>
+        </div>
+      </div>
+
+      <div class="captions-panel" aria-label="Live Captions">
+        <div class="captions-header">
+          <span>Live Cumulative Captions</span>
+          <span class="captions-meta" id="narrationLabel">Idle</span>
+        </div>
+        <div class="caption-block caption-user">
+          <div class="speaker-tag speaker-you">YOU</div>
+          <div class="caption-text" id="userCaptionText">Hold &ldquo;Hold to Talk (PTT)&rdquo; to steer your walking guide.</div>
+        </div>
+        <div class="caption-block caption-model">
+          <div class="speaker-tag speaker-guide">GUIDE</div>
+          <div class="caption-text" id="modelCaptionText">Click &ldquo;Play Walk&rdquo; to start the live Chinatown audio tour.</div>
+        </div>
+      </div>
+
+      <div class="log-panel" aria-label="Wire Protocol Log">
+        <div class="log-header">
+          <span>Wire Protocol Telemetry</span>
+          <button id="btnClearLog" class="btn-link" type="button">Clear</button>
+        </div>
+        <pre id="eventLog" class="event-log"></pre>
+      </div>
     </section>
   </main>
 

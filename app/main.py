@@ -4,7 +4,7 @@ Endpoints:
 - GET  /            -> serves static/index.html
 - GET  /static/*    -> serves static assets (app.js, styles.css)
 - GET  /health      -> liveness/readiness check (no secrets)
-- GET  /api/config  -> public browser config + Maps JS key (strictly zero server secrets)
+- GET  /api/config  -> public browser config + Maps JS key + Chinatown route polyline (strictly zero server secrets)
 - WS   /ws          -> single JSON WebSocket endpoint per listener session
 """
 
@@ -28,6 +28,7 @@ from app.schemas import (
     get_public_config_dict,
 )
 from app.session import WalkSession
+from app.simulator import ChinatownSimulator
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -38,9 +39,11 @@ logger = logging.getLogger(__name__)
 BASE_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = BASE_DIR / "static"
 
+_ROUTE_PREVIEW_POLYLINE = ChinatownSimulator().get_route_polyline()
+
 app = FastAPI(
     title="Adaptive Walking Audio Guide",
-    version="0.1.0",
+    version="0.2.0",
 )
 
 if STATIC_DIR.exists():
@@ -67,6 +70,7 @@ async def api_config() -> dict[str, Any]:
         "maps_js_api_key": os.getenv("GOOGLE_MAPS_JS_API_KEY", ""),
         "model_default": os.getenv("GEMINI_LIVE_MODEL", PRIMARY_LIVE_MODEL),
         "config": get_public_config_dict(),
+        "route_polyline": _ROUTE_PREVIEW_POLYLINE,
     }
 
 

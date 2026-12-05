@@ -533,12 +533,34 @@ class GuideSession:
 
         # 5. Interruption signal from server (non-discarded turn).
         if getattr(content, "interrupted", False):
+            # If we are still waiting for the NEW turn to start (zero audio/transcript
+            # received for the active utterance), this interrupted signal belongs to a
+            # previously superseded turn — do NOT cancel awaiting_turn_start!
+            if self.awaiting_turn_start and not self.turn_open and self._audio_bytes == 0 and not self._model_transcript:
+                return
             self.turn_open = False
             self.awaiting_turn_start = False
             self.playback_ends_at = time.monotonic()
 
         # 6. Normal turn completion boundary.
         if getattr(content, "turn_complete", False):
+            # Guard against stray empty turn_complete arriving immediately after an
+            # interrupt (e.g., Gemini sending interrupted=True followed 10 ms later by
+            # a 0ms turn_complete for the old superseded turn before the new nav/PTT
+            # turn has produced any audio or output transcript).
+            if (
+                self.awaiting_turn_start
+                and not self.turn_open
+                and self._audio_bytes == 0
+                and not self._model_transcript.strip()
+            ):
+                logger.debug(
+                    "Ignoring stray empty turn_complete while awaiting_turn_start (epoch=%s utt=%s)",
+                    self.epoch,
+                    self.utterance_id,
+                )
+                return
+
             self._finalize_user_transcript_if_needed()
             if self._model_transcript.strip() and not self._model_transcript_finalized:
                 self._model_transcript_finalized = True

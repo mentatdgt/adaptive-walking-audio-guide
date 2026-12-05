@@ -1,10 +1,14 @@
 /**
- * Adaptive Walking Audio Guide — Phase 1 Audio-Interrupt & PTT Proof UI
+ * Adaptive Walking Audio Guide — Phase 2 Split-Screen Maps & Audio Engine
  *
+ * Preserves Phase 1 audio engine verbatim:
  * - 24 kHz mono signed 16-bit LE PCM playback with ~100 ms initial lead
- * - Instant audio_clear flush (15 ms GainNode fade + stop/disconnect + two-tone chime)
+ * - Instant audio_clear flush (15 ms GainNode fade + swap + two-tone chime)
  * - Strict epoch gating: drops any audio or transcript with epoch < currentEpoch
  * - Push-to-Talk microphone capture resampled cleanly to 16 kHz mono Int16 LE PCM
+ *
+ * Adds Phase 2 live Chinatown map + directional wedge + POI candidate visualization
+ * via Google Maps JavaScript API (with automatic HTML5 Canvas vector radar fallback).
  */
 
 (() => {
@@ -13,19 +17,32 @@
   const OUT_SAMPLE_RATE = 24000;
   const IN_SAMPLE_RATE = 16000;
   const PLAYBACK_LEAD_S = 0.1;
+  const CHINATOWN_CENTER = { lat: 1.2820, lng: 103.8446 };
 
   // DOM Elements
   const modeBanner = document.getElementById("modeBanner");
   const modeLabel = document.getElementById("modeLabel");
   const modeReason = document.getElementById("modeReason");
+  const stepPill = document.getElementById("stepPill");
   const connPill = document.getElementById("connPill");
   const modelPill = document.getElementById("modelPill");
   const micStatus = document.getElementById("micStatus");
+  const gpsReadout = document.getElementById("gpsReadout");
+  const simStateLabel = document.getElementById("simStateLabel");
+  const stepDetailLabel = document.getElementById("stepDetailLabel");
+  const stepProgressBar = document.getElementById("stepProgressBar");
 
-  const btnStart = document.getElementById("btnStart");
+  const googleMapEl = document.getElementById("googleMap");
+  const mapFallbackCanvas = document.getElementById("mapFallback");
+  const mapStatusBadge = document.getElementById("mapStatusBadge");
+  const placesMeta = document.getElementById("placesMeta");
+  const candidatesList = document.getElementById("candidatesList");
+
+  const btnPlay = document.getElementById("btnPlay");
+  const btnPause = document.getElementById("btnPause");
   const btnNav = document.getElementById("btnNav");
-  const btnPtt = document.getElementById("btnPtt");
   const btnReset = document.getElementById("btnReset");
+  const btnPtt = document.getElementById("btnPtt");
   const btnClearLog = document.getElementById("btnClearLog");
 
   const metricClearMs = document.getElementById("metricClearMs");
@@ -43,6 +60,10 @@
   // Session & Audio State
   let ws = null;
   let wsConnected = false;
+  let sessionStarted = false;
+  let currentSimState = "idle";
+  let totalSteps = 24;
+
   let playbackCtx = null;
   let masterGain = null;
   let nextStartTime = 0;
@@ -51,6 +72,7 @@
   let lastUtteranceId = "";
   let currentMode = "STORYTELLING";
   let activeNarrationKind = "";
+  let activePoiId = null;
 
   const activeSources = new Set();
   const startedUtterances = new Set();
@@ -70,9 +92,25 @@
   let micSampleQueue = [];
   const MIC_CHUNK_SAMPLES = 1600; // 100 ms at 16 kHz
 
+  // Map & Vector State
+  let routePolylineCoords = [];
+  let walkedTrailCoords = [];
+  let latestFix = null;
+  let latestCandidates = [];
+
+  let gMap = null;
+  let gMapsReady = false;
+  let gRoutePreviewLine = null;
+  let gWalkedTrailLine = null;
+  let gWedgePolygon = null;
+  let gUserMarker = null;
+  let gPoiMarkers = new Map();
+  let gInfoWindow = null;
+
   function logEvent(message) {
     const now = new Date();
-    const ts = now.toTimeString().slice(0, 8) + "." + String(now.getMilliseconds()).padStart(3, "0");
+    const ts =
+      now.toTimeString().slice(0, 8) + "." + String(now.getMilliseconds()).padStart(3, "0");
     eventLog.textContent += `[${ts}] ${message}\n`;
     if (eventLog.textContent.length > 14000) {
       eventLog.textContent = eventLog.textContent.slice(-10000);
@@ -96,6 +134,21 @@
       modeBanner.classList.remove("mode-navigation");
       modeBanner.classList.add("mode-storytelling");
     }
+    updateWedgeStyle();
+    renderFallbackMap();
+  }
+
+  function updateStepUI(step, state) {
+    const safeStep = Math.max(0, Number(step) || 0);
+    const pct = totalSteps > 0 ? Math.min(100, Math.round((safeStep / totalSteps) * 100)) : 0;
+    stepPill.textContent = `Step ${safeStep} / ${totalSteps}`;
+    stepProgressBar.style.width = `${pct}%`;
+    if (state) {
+      currentSimState = state;
+      simStateLabel.textContent = `State: ${state}`;
+      btnPause.disabled = !wsConnected || state !== "playing";
+    }
+    stepDetailLabel.textContent = `Step ${safeStep} / ${totalSteps} · Pagoda St -> Maxwell Food Centre`;
   }
 
   function updatePreferenceUI(pref, triggerText) {
@@ -105,7 +158,7 @@
     if (preferred.length === 0 && excluded.length === 0 && !pref.summary) {
       prefBadge.textContent = "Default (all Chinatown POIs)";
       prefBadge.classList.remove("pref-adapted");
-      prefTrigger.textContent = "Say a preference via PTT to adapt live";
+      prefTrigger.textContent = "Speak via PTT to adapt live";
       return;
     }
     const parts = [];
@@ -125,7 +178,414 @@
   }
 
   // =========================================================================
-  // Playback Audio Engine (24 kHz Mono Signed 16-bit LE PCM)
+  // Map Engine: Google Maps JS API + Graceful Canvas Vector Radar Fallback
+  // =========================================================================
+
+  const DARK_MAP_STYLES = [
+    { elementType: "geometry", stylers: [{ color: "#121a2a" }] },
+    { elementType: "labels.text.stroke", stylers: [{ color: "#0b111d" }] },
+    { elementType: "labels.text.fill", stylers: [{ color: "#8aa0c2" }] },
+    { featureType: "road", elementType: "geometry", stylers: [{ color: "#22304b" }] },
+    { featureType: "road.arterial", elementType: "geometry", stylers: [{ color: "#2b3e60" }] },
+    { featureType: "road", elementType: "labels.text.fill", stylers: [{ color: "#a5b8d6" }] },
+    { featureType: "poi", elementType: "labels.icon", stylers: [{ visibility: "off" }] },
+    { featureType: "water", elementType: "geometry", stylers: [{ color: "#0a1628" }] },
+  ];
+
+  function candidateStateInfo(cand) {
+    if (cand.excluded_by_preference) {
+      return { key: "skipped", label: "SKIPPED", color: "#ef4444", scale: 7 };
+    }
+    if (cand.selected || (activePoiId && cand.id === activePoiId)) {
+      return { key: "selected", label: "ACTIVE", color: "#3ef0ad", scale: 10 };
+    }
+    if (cand.already_mentioned) {
+      return { key: "visited", label: "VISITED", color: "#a78bfa", scale: 7 };
+    }
+    if (cand.in_wedge) {
+      return { key: "in-wedge", label: "IN WEDGE", color: "#38bdf8", scale: 8 };
+    }
+    return { key: "outside", label: "OUTSIDE", color: "#64748b", scale: 6 };
+  }
+
+  function updateWedgeStyle() {
+    if (!gWedgePolygon) return;
+    const isNav = currentMode === "NAVIGATION";
+    gWedgePolygon.setOptions({
+      strokeColor: isNav ? "#ff4d4f" : "#3ef0ad",
+      fillColor: isNav ? "#ff4d4f" : "#10b981",
+      fillOpacity: isNav ? 0.32 : 0.22,
+    });
+  }
+
+  function initGoogleMapInstance() {
+    if (!window.google || !window.google.maps) return;
+    gMap = new google.maps.Map(googleMapEl, {
+      center: CHINATOWN_CENTER,
+      zoom: 17,
+      styles: DARK_MAP_STYLES,
+      disableDefaultUI: true,
+      zoomControl: true,
+      gestureHandling: "greedy",
+    });
+    gInfoWindow = new google.maps.InfoWindow();
+
+    gRoutePreviewLine = new google.maps.Polyline({
+      path: routePolylineCoords.map(([lat, lng]) => ({ lat, lng })),
+      geodesic: true,
+      strokeColor: "#60a5fa",
+      strokeOpacity: 0.45,
+      strokeWeight: 4,
+      map: gMap,
+    });
+
+    gWalkedTrailLine = new google.maps.Polyline({
+      path: walkedTrailCoords.map(([lat, lng]) => ({ lat, lng })),
+      geodesic: true,
+      strokeColor: "#3ef0ad",
+      strokeOpacity: 0.95,
+      strokeWeight: 5,
+      map: gMap,
+    });
+
+    gWedgePolygon = new google.maps.Polygon({
+      paths: [],
+      strokeColor: "#3ef0ad",
+      strokeOpacity: 0.9,
+      strokeWeight: 2,
+      fillColor: "#10b981",
+      fillOpacity: 0.22,
+      map: gMap,
+    });
+
+    gUserMarker = new google.maps.Marker({
+      position: CHINATOWN_CENTER,
+      map: gMap,
+      title: "Walker Position",
+      zIndex: 100,
+      icon: {
+        path: google.maps.SymbolPath.FORWARD_CLOSED_ARROW,
+        scale: 6.5,
+        rotation: 110,
+        fillColor: "#fbbf24",
+        fillOpacity: 1,
+        strokeColor: "#090d16",
+        strokeWeight: 2,
+      },
+    });
+
+    gMapsReady = true;
+    mapFallbackCanvas.style.display = "none";
+    mapStatusBadge.textContent = "Google Maps Live · Chinatown";
+    logEvent("Google Maps JS initialized");
+
+    if (latestFix) updateMapPosition(latestFix);
+    if (latestCandidates.length > 0) updateMapCandidates(latestCandidates);
+  }
+
+  function activateFallbackMap(reasonText) {
+    gMapsReady = false;
+    mapFallbackCanvas.style.display = "block";
+    mapStatusBadge.textContent = reasonText || "Vector Radar Fallback · Chinatown";
+    renderFallbackMap();
+  }
+
+  window.gm_authFailure = () => {
+    logEvent("Google Maps auth/referrer error -> switching to Vector Radar fallback");
+    activateFallbackMap("Vector Radar Fallback (Maps key restricted)");
+  };
+
+  async function bootstrapConfigAndMap() {
+    try {
+      const resp = await fetch("/api/config");
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const data = await resp.json();
+      if (data.config && data.config.total_steps) {
+        totalSteps = data.config.total_steps;
+        updateStepUI(0, "idle");
+      }
+      if (Array.isArray(data.route_polyline)) {
+        routePolylineCoords = data.route_polyline;
+      }
+      if (data.model_default) {
+        modelPill.textContent = `model: ${data.model_default}`;
+      }
+
+      renderFallbackMap();
+
+      const key = (data.maps_js_api_key || "").trim();
+      if (!key) {
+        activateFallbackMap("Vector Radar Mode (no Maps JS key)");
+        return;
+      }
+
+      mapStatusBadge.textContent = "Loading Google Maps...";
+      const script = document.createElement("script");
+      script.src = `https://maps.googleapis.com/maps/api/js?key=${encodeURIComponent(key)}&v=weekly`;
+      script.async = true;
+      script.defer = true;
+      script.onload = () => initGoogleMapInstance();
+      script.onerror = () => {
+        logEvent("Failed to load Google Maps script -> using Vector Radar fallback");
+        activateFallbackMap("Vector Radar Fallback (offline)");
+      };
+      document.head.appendChild(script);
+    } catch (err) {
+      logEvent(`Config fetch failed: ${err.message || err}`);
+      activateFallbackMap("Vector Radar Fallback");
+    }
+  }
+
+  function updateMapPosition(fix) {
+    latestFix = fix;
+    gpsReadout.textContent = `Heading ${Math.round(fix.heading_deg)}° · ${Number(fix.speed_mps).toFixed(1)} m/s`;
+
+    if (fix.step === 1) {
+      walkedTrailCoords = [[fix.lat, fix.lon]];
+    } else {
+      walkedTrailCoords.push([fix.lat, fix.lon]);
+    }
+
+    if (gMapsReady && gMap) {
+      const pos = { lat: fix.lat, lng: fix.lon };
+      gUserMarker.setPosition(pos);
+      const icon = gUserMarker.getIcon();
+      if (icon) {
+        icon.rotation = fix.heading_deg;
+        gUserMarker.setIcon(icon);
+      }
+      gWalkedTrailLine.setPath(walkedTrailCoords.map(([lat, lng]) => ({ lat, lng })));
+      if (Array.isArray(fix.wedge) && fix.wedge.length >= 3) {
+        gWedgePolygon.setPath(fix.wedge.map(([lat, lng]) => ({ lat, lng })));
+      }
+      updateWedgeStyle();
+      gMap.panTo(pos);
+    } else {
+      renderFallbackMap();
+    }
+  }
+
+  function updateMapCandidates(candidates) {
+    latestCandidates = Array.isArray(candidates) ? candidates : [];
+    renderCandidatesList(latestCandidates);
+
+    if (gMapsReady && gMap) {
+      const seenIds = new Set();
+      for (const cand of latestCandidates) {
+        seenIds.add(cand.id);
+        const info = candidateStateInfo(cand);
+        const markerIcon = {
+          path: google.maps.SymbolPath.CIRCLE,
+          scale: info.scale,
+          fillColor: info.color,
+          fillOpacity: 0.95,
+          strokeColor: "#090d16",
+          strokeWeight: 2,
+        };
+
+        let marker = gPoiMarkers.get(cand.id);
+        if (!marker) {
+          marker = new google.maps.Marker({
+            position: { lat: cand.lat, lng: cand.lon },
+            map: gMap,
+            title: `${cand.name} (${info.label})`,
+            icon: markerIcon,
+          });
+          marker.addListener("click", () => {
+            if (gInfoWindow) {
+              gInfoWindow.setContent(
+                `<div style="color:#0f172a;font-family:sans-serif;font-size:13px;">
+                  <strong>${cand.name}</strong><br/>
+                  ${info.label} · ${cand.distance_m}m · ${cand.rel_bearing_deg}&deg;
+                </div>`
+              );
+              gInfoWindow.open(gMap, marker);
+            }
+          });
+          gPoiMarkers.set(cand.id, marker);
+        } else {
+          marker.setPosition({ lat: cand.lat, lng: cand.lon });
+          marker.setTitle(`${cand.name} (${info.label})`);
+          marker.setIcon(markerIcon);
+          marker.setZIndex(info.key === "selected" ? 80 : info.key === "in-wedge" ? 50 : 20);
+        }
+      }
+
+      for (const [id, marker] of gPoiMarkers.entries()) {
+        if (!seenIds.has(id)) {
+          marker.setMap(null);
+          gPoiMarkers.delete(id);
+        }
+      }
+    } else {
+      renderFallbackMap();
+    }
+  }
+
+  function renderCandidatesList(candidates) {
+    if (!candidates || candidates.length === 0) {
+      candidatesList.innerHTML =
+        '<div class="candidate-empty">No nearby landmarks returned yet.</div>';
+      return;
+    }
+
+    candidatesList.innerHTML = "";
+    for (const cand of candidates.slice(0, 8)) {
+      const info = candidateStateInfo(cand);
+      const row = document.createElement("div");
+      row.className = `candidate-row state-${info.key}`;
+
+      const main = document.createElement("div");
+      main.className = "cand-main";
+
+      const name = document.createElement("div");
+      name.className = "cand-name";
+      name.textContent = cand.name;
+
+      const meta = document.createElement("div");
+      meta.className = "cand-meta";
+      const typeStr = (cand.types || []).slice(0, 2).join(", ") || "landmark";
+      meta.textContent = `${cand.distance_m}m · ${cand.rel_bearing_deg >= 0 ? "+" : ""}${cand.rel_bearing_deg}° · ${typeStr}`;
+
+      main.appendChild(name);
+      main.appendChild(meta);
+
+      const tag = document.createElement("span");
+      tag.className = "cand-tag";
+      tag.textContent = info.label;
+
+      row.appendChild(main);
+      row.appendChild(tag);
+      candidatesList.appendChild(row);
+    }
+  }
+
+  function renderFallbackMap() {
+    if (gMapsReady || !mapFallbackCanvas) return;
+    const rect = mapFallbackCanvas.getBoundingClientRect();
+    const w = Math.max(300, Math.round(rect.width));
+    const h = Math.max(260, Math.round(rect.height));
+    if (mapFallbackCanvas.width !== w || mapFallbackCanvas.height !== h) {
+      mapFallbackCanvas.width = w;
+      mapFallbackCanvas.height = h;
+    }
+    const ctx = mapFallbackCanvas.getContext("2d");
+    if (!ctx) return;
+
+    ctx.clearRect(0, 0, w, h);
+
+    // Compute Chinatown viewport bounds
+    const minLat = 1.2799;
+    const maxLat = 1.2841;
+    const minLon = 103.8433;
+    const maxLon = 103.8460;
+    const pad = 28;
+
+    const project = (lat, lon) => {
+      const x = pad + ((lon - minLon) / (maxLon - minLon)) * (w - pad * 2);
+      const y = h - pad - ((lat - minLat) / (maxLat - minLat)) * (h - pad * 2);
+      return [x, y];
+    };
+
+    // Subtle grid
+    ctx.strokeStyle = "rgba(148, 163, 184, 0.12)";
+    ctx.lineWidth = 1;
+    for (let i = 1; i < 6; i++) {
+      ctx.beginPath();
+      ctx.moveTo((w / 6) * i, 0);
+      ctx.lineTo((w / 6) * i, h);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(0, (h / 6) * i);
+      ctx.lineTo(w, (h / 6) * i);
+      ctx.stroke();
+    }
+
+    // Route preview polyline
+    if (routePolylineCoords.length > 1) {
+      ctx.strokeStyle = "rgba(96, 165, 250, 0.45)";
+      ctx.lineWidth = 3;
+      ctx.setLineDash([6, 5]);
+      ctx.beginPath();
+      routePolylineCoords.forEach(([lat, lon], idx) => {
+        const [x, y] = project(lat, lon);
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    // Walked trail
+    if (walkedTrailCoords.length > 1) {
+      ctx.strokeStyle = "#3ef0ad";
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      walkedTrailCoords.forEach(([lat, lon], idx) => {
+        const [x, y] = project(lat, lon);
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+    }
+
+    // Directional wedge polygon
+    if (latestFix && Array.isArray(latestFix.wedge) && latestFix.wedge.length >= 3) {
+      const isNav = currentMode === "NAVIGATION";
+      ctx.fillStyle = isNav ? "rgba(255, 77, 79, 0.28)" : "rgba(16, 185, 129, 0.24)";
+      ctx.strokeStyle = isNav ? "#ff4d4f" : "#3ef0ad";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      latestFix.wedge.forEach(([lat, lon], idx) => {
+        const [x, y] = project(lat, lon);
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    // POI markers
+    for (const cand of latestCandidates) {
+      const info = candidateStateInfo(cand);
+      const [x, y] = project(cand.lat, cand.lon);
+      ctx.fillStyle = info.color;
+      ctx.beginPath();
+      ctx.arc(x, y, info.scale * 0.85, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = "#090d16";
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      ctx.fillStyle = "#e2e8f0";
+      ctx.font = "600 11px -apple-system, sans-serif";
+      ctx.fillText(cand.name.slice(0, 26), x + 9, y + 4);
+    }
+
+    // User arrow
+    if (latestFix) {
+      const [ux, uy] = project(latestFix.lat, latestFix.lon);
+      ctx.save();
+      ctx.translate(ux, uy);
+      ctx.rotate((latestFix.heading_deg * Math.PI) / 180);
+      ctx.fillStyle = "#fbbf24";
+      ctx.strokeStyle = "#090d16";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(0, -10);
+      ctx.lineTo(7, 8);
+      ctx.lineTo(0, 4);
+      ctx.lineTo(-7, 8);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  // =========================================================================
+  // Playback Audio Engine (24 kHz Mono Signed 16-bit LE PCM — Phase 1 Intact)
   // =========================================================================
 
   async function ensurePlaybackContext() {
@@ -169,7 +629,6 @@
         osc.frequency.setValueAtTime(620, now);
         osc.frequency.setValueAtTime(840, now + 0.038);
       } else {
-        // Distinct alert chime for navigation barge-in
         osc.frequency.setValueAtTime(880, now);
         osc.frequency.setValueAtTime(1174.66, now + 0.04);
       }
@@ -188,9 +647,7 @@
           gain.disconnect();
         } catch (_) {}
       };
-    } catch (_) {
-      // Non-fatal chime error
-    }
+    } catch (_) {}
   }
 
   function handleAudioClear(msg) {
@@ -209,12 +666,12 @@
       utteranceLastSource.clear();
       nextStartTime = 0;
 
-      // Immediately swap in a fresh GainNode at 1.0 for the new epoch
+      // Fresh GainNode immediately ready for the new epoch
       masterGain = playbackCtx.createGain();
       masterGain.gain.setValueAtTime(1.0, playbackCtx.currentTime);
       masterGain.connect(playbackCtx.destination);
 
-      // Smooth 15 ms ramp down on old gain, then stop & disconnect old sources
+      // 15 ms exponential ramp down on old gain + stop & disconnect old nodes
       const now = playbackCtx.currentTime;
       oldGain.gain.cancelScheduledValues(now);
       oldGain.gain.setValueAtTime(Math.max(oldGain.gain.value, 0.0001), now);
@@ -258,6 +715,8 @@
   function maybeReportDrained(epoch, utteranceId) {
     if (!utteranceId || drainedUtterances.has(utteranceId)) return;
     if (!completedUtterances.has(utteranceId)) return;
+    // Never fire drained for an utterance that never actually started playing audio
+    if (!startedUtterances.has(utteranceId)) return;
     if (epoch < currentEpoch) return;
 
     const lastSrc = utteranceLastSource.get(utteranceId);
@@ -276,7 +735,7 @@
 
   function schedulePcmChunk(msg) {
     if (msg.epoch < currentEpoch) {
-      return; // Strict epoch gate: drop stale audio
+      return; // Strict epoch gate
     }
     if (!playbackCtx || !masterGain) return;
 
@@ -302,7 +761,6 @@
     const startAt = nextStartTime;
     nextStartTime += audioBuffer.duration;
 
-    // Measure honest Interrupt -> First Nav Audio latency
     if (
       navPendingFirstAudio &&
       navTriggeredAt !== null &&
@@ -478,11 +936,16 @@
   // WebSocket Wire Handler
   // =========================================================================
 
-  function connectWebSocketAndStart() {
-    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
-      if (ws.readyState === WebSocket.OPEN) {
+  function connectWebSocketAndPlay() {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      if (!sessionStarted) {
         sendJson({ type: "start", route: "chinatown" });
+      } else if (currentSimState !== "playing") {
+        sendJson({ type: "control", action: "play" });
       }
+      return;
+    }
+    if (ws && ws.readyState === WebSocket.CONNECTING) {
       return;
     }
 
@@ -499,6 +962,7 @@
       btnNav.disabled = false;
       btnPtt.disabled = false;
       btnReset.disabled = false;
+      btnPause.disabled = false;
       logEvent("WebSocket open -> sending start");
       sendJson({ type: "start", route: "chinatown" });
     };
@@ -521,12 +985,14 @@
 
     ws.onclose = () => {
       wsConnected = false;
+      sessionStarted = false;
       isPttDown = false;
       btnPtt.classList.remove("ptt-active");
       setConnectionStatus("DISCONNECTED");
       btnNav.disabled = true;
       btnPtt.disabled = true;
       btnReset.disabled = true;
+      btnPause.disabled = true;
       logEvent("WebSocket closed");
     };
   }
@@ -534,9 +1000,31 @@
   function handleServerMessage(msg) {
     switch (msg.type) {
       case "session_ready":
+        sessionStarted = true;
+        if (msg.config && msg.config.total_steps) {
+          totalSteps = msg.config.total_steps;
+        }
         modelPill.textContent = `model: ${msg.model || "--"}`;
         telemetryRun.textContent = msg.run_id || "--";
         logEvent(`session_ready model=${msg.model} run=${msg.run_id} route=${msg.route}`);
+        break;
+
+      case "position":
+        updateStepUI(msg.step, currentSimState);
+        updateMapPosition(msg);
+        break;
+
+      case "places_result":
+        placesMeta.textContent =
+          msg.query_id === "wedge_refresh" || msg.query_id === "pref_refresh"
+            ? `Wedge refresh · ${msg.candidates.length} POIs`
+            : `Places ${msg.status} · ${msg.latency_ms} ms · ${msg.candidates.length} POIs`;
+        updateMapCandidates(msg.candidates);
+        if (msg.query_id !== "wedge_refresh") {
+          logEvent(
+            `places_result id=${msg.query_id} status=${msg.status} latency=${msg.latency_ms}ms count=${msg.candidates.length}`
+          );
+        }
         break;
 
       case "mode":
@@ -552,12 +1040,16 @@
         if (msg.epoch < currentEpoch) return;
         currentEpoch = msg.epoch;
         activeNarrationKind = msg.kind || "";
+        activePoiId = msg.poi_id || null;
         lastUtteranceId = msg.utterance_id;
         telemetryEpoch.textContent = String(currentEpoch);
         telemetryUtterance.textContent = msg.utterance_id;
         narrationLabel.textContent = `${(msg.kind || "").toUpperCase()} · ${msg.name || ""}`;
         if (msg.kind !== "qa") {
           modelCaptionText.textContent = "...";
+        }
+        if (latestCandidates.length > 0) {
+          updateMapCandidates(latestCandidates);
         }
         logEvent(`narration_start kind=${msg.kind} epoch=${msg.epoch} utt=${msg.utterance_id}`);
         break;
@@ -572,7 +1064,7 @@
 
       case "transcript":
         if (msg.epoch < currentEpoch) {
-          return; // Strict epoch gate: drop stale transcripts
+          return; // Strict epoch gate
         }
         if (msg.role === "user") {
           userCaptionText.textContent = msg.text || "";
@@ -594,6 +1086,10 @@
         break;
 
       case "sim_state":
+        updateStepUI(msg.step, msg.state);
+        if (msg.state === "idle") {
+          sessionStarted = false;
+        }
         logEvent(`sim_state=${msg.state} route=${msg.route} step=${msg.step}`);
         break;
 
@@ -614,10 +1110,15 @@
   // UI Control Wiring
   // =========================================================================
 
-  btnStart.addEventListener("click", async () => {
+  btnPlay.addEventListener("click", async () => {
     await ensurePlaybackContext();
     await initMicrophoneUpfront();
-    connectWebSocketAndStart();
+    connectWebSocketAndPlay();
+  });
+
+  btnPause.addEventListener("click", () => {
+    sendJson({ type: "control", action: "pause" });
+    logEvent("Clicked Pause");
   });
 
   btnNav.addEventListener("click", async () => {
@@ -626,17 +1127,31 @@
     navPendingFirstAudio = true;
     metricNavFirstMs.textContent = "...";
     sendJson({ type: "control", action: "force_nav" });
-    logEvent("Clicked Trigger Navigation Interrupt -> sent force_nav");
+    logEvent("Clicked Trigger Nav Interrupt -> sent force_nav");
   });
 
   btnReset.addEventListener("click", () => {
     navTriggeredAt = null;
     navPendingFirstAudio = false;
+    activePoiId = null;
+    walkedTrailCoords = [];
+    latestFix = null;
+    latestCandidates = [];
+    sessionStarted = false;
     metricClearMs.textContent = "-- ms";
     metricNavFirstMs.textContent = "-- ms";
-    userCaptionText.textContent = 'Hold "Hold to Talk (PTT)" to speak to the guide.';
-    modelCaptionText.textContent = 'Reset complete. Click "Start Audio Test" to run again.';
+    gpsReadout.textContent = "Heading --° · -- m/s";
+    userCaptionText.textContent = 'Hold "Hold to Talk (PTT)" to steer your walking guide.';
+    modelCaptionText.textContent = 'Reset complete. Click "Play Walk" to start again.';
     narrationLabel.textContent = "Reset";
+    updateStepUI(0, "idle");
+    updateMapCandidates([]);
+    if (gMapsReady) {
+      if (gWalkedTrailLine) gWalkedTrailLine.setPath([]);
+      if (gWedgePolygon) gWedgePolygon.setPath([]);
+    } else {
+      renderFallbackMap();
+    }
     sendJson({ type: "control", action: "reset" });
     logEvent("Clicked Reset");
   });
@@ -680,7 +1195,6 @@
     logEvent("PTT up -> awaiting Gemini response");
   }
 
-  // Pointer events cover mouse + touch cleanly across desktop Chrome and mobile browsers
   btnPtt.addEventListener("pointerdown", (e) => {
     try {
       btnPtt.setPointerCapture(e.pointerId);
@@ -691,4 +1205,9 @@
   btnPtt.addEventListener("pointercancel", endPtt);
   btnPtt.addEventListener("lostpointercapture", endPtt);
   btnPtt.addEventListener("contextmenu", (e) => e.preventDefault());
+
+  window.addEventListener("resize", () => renderFallbackMap());
+
+  // Initialize public config + Google Maps on page load
+  bootstrapConfigAndMap();
 })();

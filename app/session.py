@@ -1,8 +1,7 @@
-"""Session orchestrator owning the WebSocket lifecycle, epoch, mode, and preference state.
+"""Session orchestrator owning the WebSocket lifecycle, simulator loop, epoch, mode, and preference state.
 
-Phase 1 implements the full audio-interrupt, Push-to-Talk, and voice-preference proof loop,
-while exposing clean dependency-injection hooks (`vector_engine`, `places_client`,
-`state_store`, `simulator`) for Phase 2 /swarm modules.
+Wires ChinatownSimulator, VectorEngine, PlacesClient, FirestoreStore, and GuideSession
+into one single-worker async lifecycle per WebSocket client.
 """
 
 from __future__ import annotations
@@ -16,9 +15,15 @@ import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from app.firestore_store import FirestoreStore
 from app.gemini_live import GuideSession
+from app.places_client import PlacesClient
 from app.schemas import (
+    PLACES_SEARCH_RADIUS_M,
+    SIM_TICK_S,
+    AudioEvent,
     AudioMode,
+    Candidate,
     ClientMessage,
     ControlMessage,
     ErrorEvent,
@@ -26,9 +31,14 @@ from app.schemas import (
     MicAudioMessage,
     ModeEvent,
     NarrationKind,
+    NavEvent,
     PlacesClientProtocol,
+    PlacesResultEvent,
+    PlacesStatus,
     PlaybackMessage,
     PlaybackState,
+    POI,
+    PositionEvent,
     PositionFix,
     PreferenceUpdatedEvent,
     PttMessage,
@@ -46,6 +56,8 @@ from app.schemas import (
     UserPreference,
     VectorEngineProtocol,
 )
+from app.simulator import ChinatownSimulator
+from app.vector_engine import VectorEngine
 
 logger = logging.getLogger(__name__)
 
@@ -72,13 +84,13 @@ _MUSEUM_RE = re.compile(r"\b(museum|museums|gallery|galleries)\b", re.IGNORECASE
 
 PHASE1_CHINATOWN_INTRO_PROMPT = (
     "We are beginning our walk along Pagoda Street in Chinatown, Singapore, heading toward "
-    "South Bridge Road and the historic Sri Mariamman Temple. Give a warm, vivid 4-sentence "
-    "welcome introducing the painted shophouses, the bustling five-foot ways, the scent of "
-    "roasting bak kwa and tea shops, and the colorful gopuram tower of Sri Mariamman Temple "
-    "rising just ahead."
+    "South Bridge Road and the historic Sri Mariamman Temple. Give a warm, vivid 3-sentence "
+    "welcome introducing the painted shophouses, bustling five-foot ways, and the scent of "
+    "roasting bak kwa and tea shops ahead."
 )
 
 PHASE1_FORCE_NAV_CUE = "Crossing ahead at Sago Street. Pause and check for turning traffic."
+NAV_SAFETY_TIMEOUT_S = 12.0
 
 
 def _dedupe_extend(target: list[str], items: list[str]) -> list[str]:
@@ -87,6 +99,14 @@ def _dedupe_extend(target: list[str], items: list[str]) -> list[str]:
         if item not in result:
             result.append(item)
     return result
+
+
+def _bearing_direction_phrase(rel_bearing_deg: float) -> str:
+    if abs(rel_bearing_deg) <= 12.0:
+        return "directly ahead of you"
+    if rel_bearing_deg < 0:
+        return "just ahead on your left"
+    return "just ahead on your right"
 
 
 def extract_preference_update(
@@ -173,7 +193,7 @@ def extract_preference_update(
 
 
 class WalkSession:
-    """Orchestrates one WebSocket client session and its Gemini Live GuideSession."""
+    """Orchestrates one WebSocket client session and its Gemini Live + Phase 2 walking stack."""
 
     def __init__(
         self,
@@ -182,16 +202,33 @@ class WalkSession:
         vector_engine: VectorEngineProtocol | None = None,
         places_client: PlacesClientProtocol | None = None,
         state_store: StateStoreProtocol | None = None,
-        simulator: Any | None = None,
+        simulator: ChinatownSimulator | None = None,
+        tick_s: float = SIM_TICK_S,
+        auto_start_sim: bool = True,
     ) -> None:
         self._send_event = send_event
         self.guide: GuideSessionProtocol = guide if guide is not None else GuideSession()
-
-        # Phase 2 /swarm plug-in hooks (kept None in Phase 1)
-        self.vector_engine: VectorEngineProtocol | None = vector_engine
-        self.places_client: PlacesClientProtocol | None = places_client
-        self.state_store: StateStoreProtocol | None = state_store
-        self.simulator: Any | None = simulator
+        self.vector_engine: VectorEngineProtocol = (
+            vector_engine if vector_engine is not None else VectorEngine()
+        )
+        self.places_client: PlacesClientProtocol = (
+            places_client if places_client is not None else PlacesClient()
+        )
+        self.state_store: StateStoreProtocol = (
+            state_store if state_store is not None else FirestoreStore()
+        )
+        self.simulator: ChinatownSimulator = (
+            simulator
+            if simulator is not None
+            else ChinatownSimulator(
+                vector_engine=self.vector_engine
+                if isinstance(self.vector_engine, VectorEngine)
+                else None,
+                tick_s=tick_s,
+            )
+        )
+        self._tick_s = tick_s
+        self._auto_start_sim = auto_start_sim
 
         self.checkpoint = SessionCheckpoint(
             session_id=f"sess_{uuid.uuid4().hex[:10]}",
@@ -208,19 +245,34 @@ class WalkSession:
         self._connected: bool = False
         self._closed: bool = False
         self._forward_task: asyncio.Task[None] | None = None
+        self._sim_task: asyncio.Task[None] | None = None
         self._nav_return_task: asyncio.Task[None] | None = None
+        self._nav_safety_task: asyncio.Task[None] | None = None
+
         self._active_nav_epoch: int | None = None
         self._active_nav_utterance_id: str | None = None
+        self._nav_audio_started: bool = False
+
         self._last_queried_fix: PositionFix | None = None
+        self._last_fix: PositionFix | None = None
+        self._cached_pois: list[POI] = []
+        self._query_counter: int = 0
 
     async def close(self) -> None:
-        """Tear down background tasks and close the Gemini Live session cleanly."""
+        """Tear down background tasks, save final checkpoint, and close Gemini Live + Places."""
         if self._closed:
             return
         self._closed = True
-        self._cancel_nav_return_timer()
+        self._cancel_nav_timers()
+        await self._stop_sim_loop()
+
+        # Persist final session checkpoint before tearing down
+        await self._maybe_save_checkpoint()
 
         await self.guide.close()
+
+        if isinstance(self.places_client, PlacesClient):
+            await self.places_client.aclose()
 
         if self._forward_task is not None:
             self._forward_task.cancel()
@@ -232,10 +284,34 @@ class WalkSession:
                 logger.debug("Ignoring forward task error during close", exc_info=True)
             self._forward_task = None
 
-    def _cancel_nav_return_timer(self) -> None:
+    def _cancel_nav_timers(self) -> None:
         if self._nav_return_task is not None:
             self._nav_return_task.cancel()
             self._nav_return_task = None
+        if self._nav_safety_task is not None:
+            self._nav_safety_task.cancel()
+            self._nav_safety_task = None
+
+    async def _stop_sim_loop(self) -> None:
+        if self._sim_task is not None:
+            self._sim_task.cancel()
+            try:
+                await self._sim_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logger.debug("Ignoring simulator task error on stop", exc_info=True)
+            self._sim_task = None
+
+    def _start_sim_loop(self) -> None:
+        if not self._auto_start_sim or self._closed:
+            return
+        if self._sim_task is not None and not self._sim_task.done():
+            return
+        self._sim_task = asyncio.create_task(
+            self._sim_loop(),
+            name=f"walk-sim-{self.checkpoint.session_id}",
+        )
 
     async def _emit(self, event: ServerEvent) -> None:
         if self._closed:
@@ -301,6 +377,9 @@ class WalkSession:
                 self.checkpoint.session_id = msg.session_id
 
         self.checkpoint.route = msg.route or self.checkpoint.route
+        self.simulator.route = self.checkpoint.route
+        if resumed and self.checkpoint.step > 0:
+            self.simulator.step = min(self.checkpoint.step, self.simulator.total_steps)
 
         try:
             await self._ensure_guide_connected()
@@ -318,7 +397,7 @@ class WalkSession:
         self._started = True
         self.checkpoint.mode = AudioMode.STORYTELLING
         self.checkpoint.epoch = self.guide.epoch
-        self.sim_state = SimState.playing
+        self.sim_state = self.simulator.play()
 
         await self._emit(
             SessionReadyEvent(
@@ -346,13 +425,46 @@ class WalkSession:
         )
         await self._maybe_save_checkpoint()
 
-        # Phase 1 opening Chinatown story (~10-15s of continuous speech for mid-sentence barge-in test)
+        # Opening Chinatown welcome narration
         await self.guide.narrate_poi(
             poi_name="Pagoda Street & Sri Mariamman Temple",
             poi_id="phase1_intro_chinatown",
             prompt_context=PHASE1_CHINATOWN_INTRO_PROMPT,
             preference=self.checkpoint.preference,
             kind=NarrationKind.intro,
+        )
+
+        # Launch 24-step deterministic walk loop
+        self._start_sim_loop()
+
+    async def _trigger_nav_interrupt(self, cue_text: str, reason: str) -> None:
+        self._cancel_nav_timers()
+        epoch, utt_id = await self.guide.nav_interrupt(
+            cue_text=cue_text,
+            reason=reason,
+        )
+        self._active_nav_epoch = epoch
+        self._active_nav_utterance_id = utt_id
+        self._nav_audio_started = False
+        self.checkpoint.mode = AudioMode.NAVIGATION
+        self.checkpoint.epoch = epoch
+        await self._emit(
+            ModeEvent(
+                mode=AudioMode.NAVIGATION,
+                reason=reason,
+                epoch=epoch,
+            )
+        )
+        await self._maybe_save_checkpoint()
+
+        # Generous safety valve so UI can never get stuck in NAVIGATION if upstream produces 0 audio
+        self._nav_safety_task = asyncio.create_task(
+            self._schedule_nav_return_fallback(
+                expected_epoch=epoch,
+                expected_utterance_id=utt_id,
+                delay_s=NAV_SAFETY_TIMEOUT_S,
+                reason="nav_safety_timeout",
+            )
         )
 
     async def _handle_control(self, msg: ControlMessage) -> None:
@@ -367,29 +479,17 @@ class WalkSession:
                 )
                 return
 
-            self._cancel_nav_return_timer()
-            epoch, utt_id = await self.guide.nav_interrupt(
-                cue_text=PHASE1_FORCE_NAV_CUE,
+            nav_ev = self.simulator.build_force_nav_event()
+            await self._trigger_nav_interrupt(
+                cue_text=nav_ev.cue_hint or PHASE1_FORCE_NAV_CUE,
                 reason="force_nav",
             )
-            self._active_nav_epoch = epoch
-            self._active_nav_utterance_id = utt_id
-            self.checkpoint.mode = AudioMode.NAVIGATION
-            self.checkpoint.epoch = epoch
-            await self._emit(
-                ModeEvent(
-                    mode=AudioMode.NAVIGATION,
-                    reason="force_nav",
-                    epoch=epoch,
-                )
-            )
-            await self._maybe_save_checkpoint()
 
         elif msg.action == "reset":
             await self._reset_run(reason="reset", new_route=None)
 
         elif msg.action == "pause":
-            self.sim_state = SimState.paused
+            self.sim_state = self.simulator.pause()
             await self._emit(
                 SimStateEvent(
                     state=self.sim_state,
@@ -397,12 +497,13 @@ class WalkSession:
                     step=self.checkpoint.step,
                 )
             )
+            await self._maybe_save_checkpoint()
 
         elif msg.action == "play":
             if not self._started:
                 await self._handle_start(StartMessage(route=self.checkpoint.route))
                 return
-            self.sim_state = SimState.playing
+            self.sim_state = self.simulator.play()
             await self._emit(
                 SimStateEvent(
                     state=self.sim_state,
@@ -410,16 +511,24 @@ class WalkSession:
                     step=self.checkpoint.step,
                 )
             )
+            self._start_sim_loop()
 
     async def _handle_set_route(self, msg: SetRouteMessage) -> None:
         await self._reset_run(reason="set_route", new_route=msg.route)
 
     async def _reset_run(self, reason: str, new_route: str | None) -> None:
-        self._cancel_nav_return_timer()
+        self._cancel_nav_timers()
+        await self._stop_sim_loop()
+
         self._active_nav_epoch = None
         self._active_nav_utterance_id = None
+        self._nav_audio_started = False
         self._started = False
         self._last_queried_fix = None
+        self._last_fix = None
+        self._cached_pois = []
+
+        self.sim_state = self.simulator.reset(route=new_route)
 
         if isinstance(self.guide, GuideSession):
             new_epoch = await self.guide.reset_epoch(reason=reason)
@@ -436,7 +545,6 @@ class WalkSession:
         self.checkpoint.mentioned_poi_ids = []
         self.checkpoint.last_position = None
         self.checkpoint.preference = UserPreference()
-        self.sim_state = SimState.idle
 
         if self._connected:
             await self._emit(
@@ -475,9 +583,10 @@ class WalkSession:
         if not self._connected:
             return
         if msg.state == "down":
-            self._cancel_nav_return_timer()
+            self._cancel_nav_timers()
             self._active_nav_epoch = None
             self._active_nav_utterance_id = None
+            self._nav_audio_started = False
             epoch, _ = await self.guide.ptt_start()
             self.checkpoint.epoch = epoch
             if self.checkpoint.mode != AudioMode.STORYTELLING:
@@ -489,6 +598,7 @@ class WalkSession:
                         epoch=epoch,
                     )
                 )
+                await self._maybe_save_checkpoint()
         elif msg.state == "up":
             await self.guide.ptt_end()
 
@@ -503,13 +613,28 @@ class WalkSession:
         await self.guide.send_mic(pcm_bytes)
 
     async def _handle_playback(self, msg: PlaybackMessage) -> None:
+        if (
+            msg.state == PlaybackState.started
+            and self.checkpoint.mode == AudioMode.NAVIGATION
+            and self._active_nav_epoch is not None
+            and msg.epoch == self._active_nav_epoch
+            and (
+                not self._active_nav_utterance_id
+                or msg.utterance_id == self._active_nav_utterance_id
+            )
+        ):
+            self._nav_audio_started = True
+
         if msg.state in (PlaybackState.drained, PlaybackState.cleared):
             if isinstance(self.guide, GuideSession):
                 self.guide.mark_playback_drained(msg.epoch, msg.utterance_id)
 
+        # Only transition NAVIGATION -> STORYTELLING on `drained` AFTER the active nav
+        # utterance has actually started playing audio!
         if (
             msg.state == PlaybackState.drained
             and self.checkpoint.mode == AudioMode.NAVIGATION
+            and self._nav_audio_started
             and self._active_nav_epoch is not None
             and msg.epoch == self._active_nav_epoch
             and (
@@ -520,11 +645,12 @@ class WalkSession:
             await self._return_to_storytelling(reason="nav_drained")
 
     async def _return_to_storytelling(self, reason: str) -> None:
-        self._cancel_nav_return_timer()
+        self._cancel_nav_timers()
         if self.checkpoint.mode != AudioMode.NAVIGATION:
             return
         self._active_nav_epoch = None
         self._active_nav_utterance_id = None
+        self._nav_audio_started = False
         self.checkpoint.mode = AudioMode.STORYTELLING
         await self._emit(
             ModeEvent(
@@ -540,6 +666,7 @@ class WalkSession:
         expected_epoch: int,
         expected_utterance_id: str,
         delay_s: float,
+        reason: str = "nav_turn_complete_drain",
     ) -> None:
         try:
             await asyncio.sleep(max(0.1, delay_s))
@@ -548,7 +675,7 @@ class WalkSession:
                 and self._active_nav_epoch == expected_epoch
                 and self._active_nav_utterance_id == expected_utterance_id
             ):
-                await self._return_to_storytelling(reason="nav_turn_complete_drain")
+                await self._return_to_storytelling(reason=reason)
         except asyncio.CancelledError:
             pass
 
@@ -556,6 +683,15 @@ class WalkSession:
         """Forward GuideSession events to the WebSocket and run session-level hooks."""
         try:
             async for event in self.guide.events():
+                # Mark nav audio as genuinely started as soon as first nav PCM arrives
+                if (
+                    isinstance(event, AudioEvent)
+                    and self.checkpoint.mode == AudioMode.NAVIGATION
+                    and self._active_nav_epoch == event.epoch
+                    and self._active_nav_utterance_id == event.utterance_id
+                ):
+                    self._nav_audio_started = True
+
                 await self._emit(event)
 
                 # Voice Preference Hook on finalized user transcript
@@ -573,14 +709,17 @@ class WalkSession:
                             )
                         )
                         await self._maybe_save_checkpoint()
+                        await self._refresh_wedge_candidates_after_preference()
 
-                # Fallback transition from NAVIGATION -> STORYTELLING after nav turn completes
+                # Fallback transition from NAVIGATION -> STORYTELLING ONLY after real nav audio played
                 elif isinstance(event, TurnCompleteEvent):
                     if (
                         self.checkpoint.mode == AudioMode.NAVIGATION
                         and self._active_nav_epoch == event.epoch
                         and self._active_nav_utterance_id == event.utterance_id
+                        and (self._nav_audio_started or event.audio_ms > 0)
                     ):
+                        self._nav_audio_started = True
                         remaining_s = 0.25
                         if isinstance(self.guide, GuideSession):
                             remaining_s = max(
@@ -589,7 +728,8 @@ class WalkSession:
                             )
                         elif event.audio_ms > 0:
                             remaining_s = event.audio_ms / 1000.0 + 0.25
-                        self._cancel_nav_return_timer()
+                        if self._nav_return_task is not None:
+                            self._nav_return_task.cancel()
                         self._nav_return_task = asyncio.create_task(
                             self._schedule_nav_return_fallback(
                                 expected_epoch=event.epoch,
@@ -602,7 +742,170 @@ class WalkSession:
         except Exception:
             logger.exception("Error forwarding GuideSession events")
 
-    async def on_position_fix(self, fix: PositionFix) -> None:
-        """Placeholder hook for Phase 2 simulator ticks (vector engine + Places + narration)."""
+    async def _refresh_wedge_candidates_after_preference(self) -> None:
+        """Immediately refresh candidate statuses on the map when preferences change."""
+        if self._last_fix is None:
+            return
+        active_pois = self._cached_pois or self.simulator.get_fallback_pois()
+        candidates = self.vector_engine.filter_in_wedge(
+            fix=self._last_fix,
+            pois=active_pois,
+            mentioned_ids=set(self.checkpoint.mentioned_poi_ids),
+            preference=self.checkpoint.preference,
+        )
+        await self._emit(
+            PlacesResultEvent(
+                query_id="pref_refresh",
+                latency_ms=0,
+                status=PlacesStatus.ok,
+                candidates=candidates,
+            )
+        )
+
+    async def _sim_loop(self) -> None:
+        """Drive the 24-step Chinatown walking simulator at SIM_TICK_S cadence."""
+        try:
+            # Advance step 1 immediately after start so map + wedge + Places populate right away
+            if self.simulator.step == 0 and self.sim_state == SimState.playing:
+                fix, nav_event = self.simulator.step_next()
+                await self.on_position_fix(fix, nav_event=nav_event)
+
+            while not self._closed and self.sim_state != SimState.finished:
+                await asyncio.sleep(self._tick_s)
+                if self._closed:
+                    break
+                if self.sim_state != SimState.playing:
+                    continue
+
+                fix, nav_event = self.simulator.step_next()
+                self.sim_state = self.simulator.state
+                await self.on_position_fix(fix, nav_event=nav_event)
+
+                if self.sim_state == SimState.finished:
+                    await self._emit(
+                        SimStateEvent(
+                            state=SimState.finished,
+                            route=self.checkpoint.route,
+                            step=self.checkpoint.step,
+                        )
+                    )
+                    await self._maybe_save_checkpoint()
+                    break
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Error inside walking simulator loop")
+
+    async def on_position_fix(
+        self,
+        fix: PositionFix,
+        nav_event: NavEvent | None = None,
+    ) -> list[Candidate]:
+        """Process one GPS fix: emit position, query Places if displaced, filter wedge, and narrate."""
+        self._last_fix = fix
         self.checkpoint.step = fix.step
         self.checkpoint.last_position = fix.model_dump()
+
+        await self._emit(
+            PositionEvent(
+                step=fix.step,
+                total_steps=fix.total_steps,
+                segment=fix.segment,
+                lat=fix.lat,
+                lon=fix.lon,
+                heading_deg=fix.heading_deg,
+                speed_mps=fix.speed_mps,
+                wedge=fix.wedge,
+            )
+        )
+        await self._emit(
+            SimStateEvent(
+                state=self.sim_state,
+                route=self.checkpoint.route,
+                step=fix.step,
+            )
+        )
+
+        # Automatic navigation barge-in at route NavEvent checkpoints
+        if nav_event is not None and self._connected:
+            await self._trigger_nav_interrupt(
+                cue_text=nav_event.cue_hint,
+                reason=nav_event.label,
+            )
+
+        # Query Google Places API (New) when displacement >= 45m or heading shift > 45 deg
+        if self.vector_engine.should_query(fix, self._last_queried_fix):
+            self._last_queried_fix = fix
+            self._query_counter += 1
+            query_id = f"q_{self._query_counter}"
+            status, latency_ms, pois = await self.places_client.search_nearby(
+                lat=fix.lat,
+                lon=fix.lon,
+                radius_m=PLACES_SEARCH_RADIUS_M,
+            )
+            if status == PlacesStatus.ok and pois:
+                self._cached_pois = pois
+            active_pois = self._cached_pois if self._cached_pois else self.simulator.get_fallback_pois()
+            candidates = self.vector_engine.filter_in_wedge(
+                fix=fix,
+                pois=active_pois,
+                mentioned_ids=set(self.checkpoint.mentioned_poi_ids),
+                preference=self.checkpoint.preference,
+            )
+            await self._emit(
+                PlacesResultEvent(
+                    query_id=query_id,
+                    latency_ms=latency_ms,
+                    status=status,
+                    candidates=candidates,
+                )
+            )
+        else:
+            active_pois = self._cached_pois if self._cached_pois else self.simulator.get_fallback_pois()
+            candidates = self.vector_engine.filter_in_wedge(
+                fix=fix,
+                pois=active_pois,
+                mentioned_ids=set(self.checkpoint.mentioned_poi_ids),
+                preference=self.checkpoint.preference,
+            )
+            await self._emit(
+                PlacesResultEvent(
+                    query_id="wedge_refresh",
+                    latency_ms=0,
+                    status=PlacesStatus.ok,
+                    candidates=candidates,
+                )
+            )
+
+        # Narrate top selected unmentioned POI when in STORYTELLING mode and guide is free
+        if (
+            self._connected
+            and nav_event is None
+            and self.checkpoint.mode == AudioMode.STORYTELLING
+            and not self.guide.is_speaking_or_busy()
+        ):
+            selected = next((c for c in candidates if c.selected), None)
+            if selected is not None:
+                self.checkpoint.mentioned_poi_ids.append(selected.id)
+                direction = _bearing_direction_phrase(selected.rel_bearing_deg)
+                type_label = ", ".join(selected.types[:2]) if selected.types else "landmark"
+                prompt_context = (
+                    f"We are approaching {selected.name} ({type_label}), about "
+                    f"{int(round(selected.distance_m))} meters {direction}. "
+                    f"Share a vivid, grounded 2-3 sentence story about why it matters to Chinatown, Singapore."
+                )
+                await self.guide.narrate_poi(
+                    poi_name=selected.name,
+                    poi_id=selected.id,
+                    prompt_context=prompt_context,
+                    preference=self.checkpoint.preference,
+                    kind=NarrationKind.poi,
+                )
+                await self._maybe_save_checkpoint()
+                return candidates
+
+        # Periodic milestone checkpoint
+        if fix.step % 4 == 0:
+            await self._maybe_save_checkpoint()
+
+        return candidates
