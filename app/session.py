@@ -1067,7 +1067,7 @@ class WalkSession:
                 prompt_context = (
                     f"Along {street_label}, we are approaching {selected.name} ({type_label}), "
                     f"about {int(round(selected.distance_m))} meters {direction}. "
-                    f"Share a vivid, grounded 2-3 sentence story about why it matters to Chinatown, Singapore."
+                    f"Share a vivid 2-3 sentence story about why it matters to Chinatown, Singapore."
                 )
                 await self.guide.narrate_poi(
                     poi_name=selected.name,

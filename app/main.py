@@ -39,8 +39,8 @@ logger = logging.getLogger(__name__)
 BASE_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = BASE_DIR / "static"
 
-APP_VERSION = "v0.2.8"
-APP_UPDATED_AT = "2026-12-05 14:55 SGT"
+APP_VERSION = "v0.2.9"
+APP_UPDATED_AT = "2026-12-05 15:50 SGT"
 
 
 def _get_build_label() -> str:
