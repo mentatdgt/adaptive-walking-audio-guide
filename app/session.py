@@ -285,6 +285,7 @@ class WalkSession:
         self._query_counter: int = 0
         self._pending_location_context: str | None = None
         self._last_context_segment: int | None = None
+        self._proactive_story_paused: bool = False
         self._save_tasks: set[asyncio.Task[None]] = set()
 
     async def close(self) -> None:
@@ -607,6 +608,7 @@ class WalkSession:
         self._cached_pois = []
         self._pending_location_context = None
         self._last_context_segment = None
+        self._proactive_story_paused = False
 
         self.sim_state = self.simulator.reset(route=new_route)
 
@@ -663,6 +665,7 @@ class WalkSession:
         if not self._connected:
             return
         if msg.state == "down":
+            self._proactive_story_paused = True
             self._cancel_nav_timers()
             self._active_nav_epoch = None
             self._active_nav_utterance_id = None
@@ -782,6 +785,9 @@ class WalkSession:
                 # ALWAYS emit event (especially AudioClearEvent) to WebSocket FIRST
                 # before any mode transitions or background checkpoint saves!
                 await self._emit(event)
+
+                if isinstance(event, AudioClearEvent) and event.reason in ("voice_barge_in", "ptt"):
+                    self._proactive_story_paused = True
 
                 if (
                     isinstance(event, AudioClearEvent)
@@ -927,7 +933,7 @@ class WalkSession:
             else "Nearest landmark right now: None in immediate range."
         )
         lines = [
-            f"LATEST LIVE GPS POSITION (supersedes all earlier streets/steps — always answer 'where am I / what is nearest' from this exact position): {street_label} (step {fix.step}/{fix.total_steps}, heading {int(round(fix.heading_deg))} deg).",
+            f"LATEST LIVE GPS POSITION (supersedes all earlier streets/steps — always answer 'where am I / what is nearest' from this exact position using walker-relative directions only, never north/south/east/west): {street_label} (step {fix.step}/{fix.total_steps}).",
             nearest_line,
             pref_line,
             "Nearby Places from Google Places API:",
@@ -1035,10 +1041,11 @@ class WalkSession:
             self._pending_location_context = self._build_places_micro_context(fix, candidates)
             await self._flush_pending_location_context()
 
-        # Narrate top selected unmentioned POI when in STORYTELLING mode and guide is free
+        # Narrate top selected unmentioned POI when in STORYTELLING mode, not paused by barge-in, and guide is free
         if (
             self._connected
             and self.checkpoint.mode == AudioMode.STORYTELLING
+            and not self._proactive_story_paused
             and not getattr(self.guide, "_qa_open", False)
             and not getattr(self.guide, "_user_speech_active", False)
             and not self.guide.is_speaking_or_busy()
