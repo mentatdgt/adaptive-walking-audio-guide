@@ -249,6 +249,44 @@ html, body {
   font-weight: 800;
 }
 
+.zero-ui-callout {
+  background: linear-gradient(90deg, rgba(62, 240, 173, 0.08), rgba(56, 189, 248, 0.07));
+  border-bottom: 1px solid rgba(62, 240, 173, 0.22);
+  padding: 8px 20px;
+}
+
+.zero-ui-callout-inner {
+  max-width: 1440px;
+  margin: 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.zero-ui-badge {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  padding: 3px 9px;
+  border-radius: 999px;
+  color: #06281c;
+  background: #3ef0ad;
+}
+
+.zero-ui-copy {
+  font-size: 13px;
+  line-height: 1.4;
+  color: #cbd5e1;
+}
+
+.zero-ui-copy strong {
+  color: #f8fafc;
+  font-weight: 700;
+}
+
 .subtitle {
   margin: 3px 0 0;
   color: var(--text-muted);

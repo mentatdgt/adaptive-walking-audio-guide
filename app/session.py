@@ -932,8 +932,16 @@ class WalkSession:
             if nearest is not None
             else "Nearest landmark right now: None in immediate range."
         )
+        orientation_hints = {
+            0: "Behind you: Chinatown MRT Exit A / Pagoda Street entrance. Straight ahead: Pagoda Street toward South Bridge Road.",
+            1: "Behind you (walk back the way you came): Pagoda Street & Chinatown Heritage Centre. Straight ahead: South Bridge Road past Sri Mariamman Temple toward Sago Street.",
+            2: "Behind you (walk back the way you came): Sri Mariamman Temple & Pagoda Street. Straight ahead: South Bridge Road past Buddha Tooth Relic Temple toward Kadayanallur Street.",
+            3: "Behind you (walk back the way you came): Buddha Tooth Relic Temple & Sago Street. Straight ahead: Kadayanallur Street right into Maxwell Food Centre.",
+        }
+        orient_line = orientation_hints.get(fix.segment, orientation_hints[0])
         lines = [
-            f"LATEST LIVE GPS POSITION (supersedes all earlier streets/steps — always answer 'where am I / what is nearest' from this exact position using walker-relative directions only, never north/south/east/west): {street_label} (step {fix.step}/{fix.total_steps}).",
+            f"LATEST LIVE GPS POSITION (supersedes all earlier streets/steps — answer 'where am I / what is nearest' from here using ONLY body-relative cues like 'keep walking straight', 'walk back the way you came', 'turn left/right', NEVER compass directions north/south/east/west): {street_label} (step {fix.step}/{fix.total_steps}).",
+            f"Walker orientation along route: {orient_line}",
             nearest_line,
             pref_line,
             "Nearby Places from Google Places API:",
