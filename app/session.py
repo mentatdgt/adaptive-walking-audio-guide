@@ -21,6 +21,7 @@ from app.places_client import PlacesClient
 from app.schemas import (
     PLACES_SEARCH_RADIUS_M,
     SIM_TICK_S,
+    AudioClearEvent,
     AudioEvent,
     AudioMode,
     Candidate,
@@ -683,6 +684,15 @@ class WalkSession:
         """Forward GuideSession events to the WebSocket and run session-level hooks."""
         try:
             async for event in self.guide.events():
+                # If natural hands-free voice barge-in clears audio while in manual NAVIGATION mode,
+                # return cleanly to STORYTELLING so the listener stays in control.
+                if (
+                    isinstance(event, AudioClearEvent)
+                    and event.reason == "voice_barge_in"
+                    and self.checkpoint.mode == AudioMode.NAVIGATION
+                ):
+                    await self._return_to_storytelling(reason="voice_barge_in")
+
                 # Mark nav audio as genuinely started as soon as first nav PCM arrives
                 if (
                     isinstance(event, AudioEvent)
@@ -796,12 +806,52 @@ class WalkSession:
         except Exception:
             logger.exception("Error inside walking simulator loop")
 
+    def _build_places_micro_context(
+        self,
+        fix: PositionFix,
+        candidates: list[Candidate],
+    ) -> str:
+        """Build a concise spatial & Places micro-context snapshot for grounded Q&A."""
+        street_label = self.simulator.get_segment_label(fix.segment)
+        nearby_lines: list[str] = []
+        for cand in candidates[:6]:
+            types_str = ", ".join(cand.types[:3]) if cand.types else "landmark"
+            direction = _bearing_direction_phrase(cand.rel_bearing_deg)
+            status_tags: list[str] = []
+            if cand.in_wedge:
+                status_tags.append("in forward view")
+            if cand.excluded_by_preference:
+                status_tags.append("skipped by preference")
+            if cand.already_mentioned:
+                status_tags.append("already discussed")
+            tag_str = f" [{', '.join(status_tags)}]" if status_tags else ""
+            nearby_lines.append(
+                f"- {cand.name} ({types_str}): {int(round(cand.distance_m))}m {direction}{tag_str}"
+            )
+        pref_line = (
+            f"Active listener preference: {self.checkpoint.preference.summary}"
+            if self.checkpoint.preference.summary
+            else "Active listener preference: None (open to all Chinatown stories)"
+        )
+        lines = [
+            f"Current location: {street_label} (step {fix.step}/{fix.total_steps}, heading {int(round(fix.heading_deg))} deg).",
+            pref_line,
+            "Nearby Places from Google Places API:",
+            *(nearby_lines if nearby_lines else ["- No POIs currently within range."]),
+        ]
+        return "\n".join(lines)
+
     async def on_position_fix(
         self,
         fix: PositionFix,
         nav_event: NavEvent | None = None,
     ) -> list[Candidate]:
-        """Process one GPS fix: emit position, query Places if displaced, filter wedge, and narrate."""
+        """Process one GPS fix: emit position, query Places if displaced, filter wedge, and narrate.
+
+        Automatic street-crossing / junction navigation cut-ins are disabled; navigation cues
+        are opt-in/explicit only via `control(action="force_nav")`.
+        """
+        _ = nav_event  # Kept in signature for compatibility; never auto-interrupts
         self._last_fix = fix
         self.checkpoint.step = fix.step
         self.checkpoint.last_position = fix.model_dump()
@@ -826,15 +876,10 @@ class WalkSession:
             )
         )
 
-        # Automatic navigation barge-in at route NavEvent checkpoints
-        if nav_event is not None and self._connected:
-            await self._trigger_nav_interrupt(
-                cue_text=nav_event.cue_hint,
-                reason=nav_event.label,
-            )
-
         # Query Google Places API (New) when displacement >= 45m or heading shift > 45 deg
+        queried_places = False
         if self.vector_engine.should_query(fix, self._last_queried_fix):
+            queried_places = True
             self._last_queried_fix = fix
             self._query_counter += 1
             query_id = f"q_{self._query_counter}"
@@ -877,10 +922,20 @@ class WalkSession:
                 )
             )
 
+        # Silently refresh Gemini Live's spatial & Places micro-context when Places updates
+        # so follow-up Q&A questions are grounded in exact nearby landmarks
+        if (
+            queried_places
+            and self._connected
+            and isinstance(self.guide, GuideSession)
+            and not self.guide.is_speaking_or_busy()
+        ):
+            micro_context = self._build_places_micro_context(fix, candidates)
+            await self.guide.update_location_context(micro_context)
+
         # Narrate top selected unmentioned POI when in STORYTELLING mode and guide is free
         if (
             self._connected
-            and nav_event is None
             and self.checkpoint.mode == AudioMode.STORYTELLING
             and not self.guide.is_speaking_or_busy()
         ):
@@ -888,10 +943,11 @@ class WalkSession:
             if selected is not None:
                 self.checkpoint.mentioned_poi_ids.append(selected.id)
                 direction = _bearing_direction_phrase(selected.rel_bearing_deg)
-                type_label = ", ".join(selected.types[:2]) if selected.types else "landmark"
+                type_label = ", ".join(selected.types[:3]) if selected.types else "landmark"
+                street_label = self.simulator.get_segment_label(fix.segment)
                 prompt_context = (
-                    f"We are approaching {selected.name} ({type_label}), about "
-                    f"{int(round(selected.distance_m))} meters {direction}. "
+                    f"Along {street_label}, we are approaching {selected.name} ({type_label}), "
+                    f"about {int(round(selected.distance_m))} meters {direction}. "
                     f"Share a vivid, grounded 2-3 sentence story about why it matters to Chinatown, Singapore."
                 )
                 await self.guide.narrate_poi(

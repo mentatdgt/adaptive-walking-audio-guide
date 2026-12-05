@@ -82,8 +82,8 @@
         </button>
 
         <button id="btnNav" class="btn btn-danger" type="button" disabled>
-          <span class="btn-title">Trigger Nav Interrupt</span>
-          <span class="btn-sub">Instant barge-in cue</span>
+          <span class="btn-title">Manual Nav Alert</span>
+          <span class="btn-sub">Opt-in safety cue</span>
         </button>
 
         <button id="btnReset" class="btn btn-neutral" type="button" disabled>
@@ -93,9 +93,13 @@
       </div>
 
       <div class="ptt-row">
+        <button id="btnHandsFree" class="btn btn-handsfree handsfree-on" type="button">
+          <span class="btn-title">Hands-Free Voice: ON</span>
+          <span class="btn-sub">Speak naturally anytime to barge in &amp; ask Q&amp;A</span>
+        </button>
         <button id="btnPtt" class="btn btn-ptt" type="button" disabled>
-          <span class="btn-title">Hold to Talk (PTT)</span>
-          <span class="btn-sub">Try: &ldquo;I&rsquo;ve seen enough temples. Tell me about food instead.&rdquo;</span>
+          <span class="btn-title">Hold to Talk (Fallback)</span>
+          <span class="btn-sub">Optional PTT · &ldquo;I&rsquo;ve seen enough temples...&rdquo;</span>
         </button>
         <div class="mic-status" id="micStatus">Mic: Not requested</div>
       </div>
@@ -137,7 +141,7 @@
         </div>
         <div class="caption-block caption-user">
           <div class="speaker-tag speaker-you">YOU</div>
-          <div class="caption-text" id="userCaptionText">Hold &ldquo;Hold to Talk (PTT)&rdquo; to steer your walking guide.</div>
+          <div class="caption-text" id="userCaptionText">Just speak naturally anytime (or hold PTT) to ask questions or steer your guide.</div>
         </div>
         <div class="caption-block caption-model">
           <div class="speaker-tag speaker-guide">GUIDE</div>

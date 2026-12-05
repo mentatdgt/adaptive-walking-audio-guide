@@ -109,8 +109,10 @@ def test_simulator_24_steps_and_nav_checkpoints() -> None:
             nav_steps.append(nav_ev.step)
 
     assert sim.state == SimState.finished
-    assert 10 in nav_steps  # Sago Street crossing
-    assert 19 in nav_steps  # Maxwell junction turn
+    # Automatic street-crossing / junction nav cut-ins are disabled by default (opt-in only)
+    assert nav_steps == []
+    assert sim.get_nav_event(10) is not None
+    assert sim.get_nav_event(19) is not None
 
     # Route starts near Pagoda St and ends near Maxwell Food Centre
     assert haversine_m(fixes[0].lat, fixes[0].lon, 1.28358, 103.84395) < 5.0
@@ -486,6 +488,102 @@ def test_walk_session_phase2_tick_narrates_preferred_poi_and_skips_excluded_temp
             saved = await store.load_checkpoint(session.checkpoint.session_id)
             assert saved is not None
             assert "fallback_maxwell_food_centre" in saved.mentioned_poi_ids
+        finally:
+            await session.close()
+
+    asyncio.run(_run())
+
+
+def test_hands_free_voice_barge_in_and_places_micro_context() -> None:
+    """Verify natural speech VAD barge-in clears playback immediately & Places context injects cleanly."""
+
+    async def _run() -> None:
+        guide = GuideSession(api_key="test-key")
+        fake_live = FakeLiveSession()
+        guide._session = fake_live
+
+        # 1. Hands-free continuous mic works without pressing PTT
+        await guide.send_mic(b"\x01\x02" * 320)
+        assert any("audio" in req for req in fake_live.realtime_inputs)
+
+        # 2. Model is mid-speech (epoch 1)
+        await guide.narrate_poi("Sri Mariamman Temple", poi_id="poi_temple")
+        guide._handle_server_content(
+            _make_server_content(pcm_bytes=b"\x01\x02" * 4800, output_text="Sri Mariamman Temple...")
+        )
+        # Drain initial events
+        while not guide._event_queue.empty():
+            guide._event_queue.get_nowait()
+
+        assert guide.epoch == 1
+        assert guide.turn_open is True
+
+        # 3. User speaks naturally -> server VAD sends VoiceActivity START
+        guide._handle_voice_activity(SimpleNamespace(voice_activity_type="ACTIVITY_START"))
+        events: list[ServerEvent] = []
+        while not guide._event_queue.empty():
+            ev = guide._event_queue.get_nowait()
+            if ev is not None:
+                events.append(ev)
+
+        assert guide.epoch == 2
+        assert any(
+            getattr(e, "type", None) == "audio_clear" and e.epoch == 2 and e.reason == "voice_barge_in"
+            for e in events
+        )
+        assert guide.discard_superseded_turn is True
+
+        # 4. Silent Places micro-context injection when idle uses turn_complete=False
+        guide.turn_open = False
+        guide.awaiting_turn_start = False
+        guide.discard_superseded_turn = False
+        guide._user_speech_active = False
+        before_count = len(fake_live.client_contents)
+        await guide.update_location_context("Current location: Pagoda Street\n- Maxwell Food Centre")
+        assert len(fake_live.client_contents) == before_count + 1
+        assert fake_live.client_contents[-1]["turn_complete"] is False
+
+    asyncio.run(_run())
+
+
+def test_no_automatic_crossing_cut_in_during_walk() -> None:
+    """Confirm step 10 (Sago Street) & step 19 (Maxwell) never auto-switch mode to NAVIGATION."""
+
+    async def _run() -> None:
+        emitted: list[ServerEvent] = []
+
+        async def capture(ev: ServerEvent) -> None:
+            emitted.append(ev)
+
+        guide = GuideSession(api_key="test-key")
+        fake_live = FakeLiveSession()
+
+        async def fake_connect() -> str:
+            guide._session = fake_live
+            guide.active_model = "gemini-4-live"
+            guide._running = True
+            return guide.active_model
+
+        guide.connect = fake_connect  # type: ignore[method-assign]
+
+        session = WalkSession(
+            send_event=capture,
+            guide=guide,
+            places_client=PlacesClient(api_key=""),
+            state_store=FirestoreStore(use_firestore=False),
+            auto_start_sim=False,
+        )
+        try:
+            await session.handle_message(StartMessage(route="chinatown"))
+            for _ in range(TOTAL_STEPS):
+                fix, nav_ev = session.simulator.step_next()
+                assert nav_ev is None
+                await session.on_position_fix(fix, nav_event=nav_ev)
+            assert session.checkpoint.mode == AudioMode.STORYTELLING
+            assert not any(
+                isinstance(e, ModeEvent) and e.mode == AudioMode.NAVIGATION
+                for e in emitted
+            )
         finally:
             await session.close()
 

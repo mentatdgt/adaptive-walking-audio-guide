@@ -404,12 +404,29 @@ html, body {
 
 .ptt-row {
   display: flex;
-  gap: 12px;
+  gap: 10px;
   align-items: stretch;
+  flex-wrap: wrap;
 }
 
+.ptt-row .btn-handsfree,
 .ptt-row .btn-ptt {
-  flex: 1;
+  flex: 1 1 200px;
+}
+
+.btn-handsfree {
+  background: var(--surface-alt);
+  border-color: var(--border);
+}
+
+.btn-handsfree.handsfree-on {
+  background: #0d3b32;
+  border-color: var(--story-border);
+  box-shadow: 0 0 14px rgba(25, 169, 116, 0.25);
+}
+
+.btn-handsfree.handsfree-on:hover {
+  background: #124d42;
 }
 
 @media (max-width: 640px) {

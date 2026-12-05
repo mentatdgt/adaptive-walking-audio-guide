@@ -3,9 +3,14 @@
 Connects to Gemini Live (`gemini-4-live` primary, automatic fallback to `gemini-3.8-live`)
 using `google-genai` SDK with `http_options={"api_version": "v1beta"}`.
 
-Implements strict epoch and superseded-turn gating so interruptions (navigation alerts
-and Push-to-Talk) flush browser audio immediately and never leak late PCM chunks from
-a superseded model turn.
+Features:
+- Natural hands-free voice barge-in via server-side Automatic Activity Detection (VAD)
+  with immediate local `audio_clear` + epoch bump, plus optional Push-to-Talk fallback
+  (`audio_stream_end=True` Hybrid VAD flush).
+- Google Search grounding (`types.Tool(google_search=types.GoogleSearch())`) + live
+  location/Places micro-context injection for deeply researched Q&A responses.
+- Strict epoch and superseded-turn gating so interruptions never leak late PCM chunks or
+  stray 0ms `turn_complete` frames from a superseded turn.
 """
 
 from __future__ import annotations
@@ -44,36 +49,54 @@ BYTES_PER_SECOND_OUT = AUDIO_OUT_RATE_HZ * 2  # 24 kHz * 16-bit mono = 48,000 B/
 BYTES_PER_MS_OUT = BYTES_PER_SECOND_OUT / 1000.0  # 48 B/ms
 
 SYSTEM_INSTRUCTION = (
-    "You are a warm, observant urban walking audio guide leading a listener through "
-    "Chinatown, Singapore. Keep your stories vivid, sensory, and concise (2-3 sentences max "
-    "unless asked to open a walk). If you are unsure of a specific historical date or fact, "
-    "stay accurate and general—never invent dates or details. "
-    "When you receive a message starting with [NAVIGATION], immediately stop storytelling "
-    "and deliver ONLY a crisp, calm 1-sentence situational safety or wayfinding cue. "
-    "When the listener speaks to state a preference (for example, saying they have seen "
-    "enough temples and want to hear about food instead), acknowledge it warmly in 1 short "
-    "sentence and respect that preference going forward."
+    "You are an erudite, warm, observant urban walking audio guide leading a listener through "
+    "Chinatown, Singapore.\n"
+    "1. Ambient pass-by storytelling (messages starting with [POI STORY] or [WALK INTRO]): "
+    "Keep ambient landmark stories vivid, sensory, and concise (2-3 sentences max) so they "
+    "flow naturally while walking.\n"
+    "2. Listener questions & follow-ups (anything the listener asks aloud by voice): "
+    "Switch into deeply researched local historian, architect, and culinary guide mode. "
+    "Use Google Search grounding and the live [CONTEXT UPDATE] nearby-Places details to give "
+    "a substantive, well-researched 4-6 sentence answer—include concrete historical context, "
+    "architectural or cultural details, authentic local terminology (such as gopuram, kaki lima "
+    "five-foot ways, Peranakan shophouses, or specific celebrated hawker stalls/dishes when "
+    "asked about food), and directly answer every part of the question instead of giving a "
+    "generic recap. Stay factual and never invent dates or details.\n"
+    "3. Listener preferences: When the listener states a preference (such as having seen enough "
+    "temples and wanting food instead), acknowledge it warmly in 1-2 sentences and respect it "
+    "for the rest of the walk.\n"
+    "4. Explicit navigation alerts: ONLY when you receive a message starting with [NAVIGATION], "
+    "immediately deliver a crisp, calm 1-sentence situational safety or wayfinding cue.\n"
+    "5. Silent context updates: Messages starting with [CONTEXT UPDATE] update your awareness "
+    "of the listener's current street and nearby Places—absorb them silently for future Q&A "
+    "and do not narrate them unless asked."
 )
 
 
 def build_live_connect_config(
     system_instruction: str = SYSTEM_INSTRUCTION,
+    enable_google_search: bool = True,
 ) -> types.LiveConnectConfig:
-    """Build the Phase 1/2 LiveConnectConfig.
+    """Build the Gemini LiveConnectConfig with hands-free VAD barge-in & Google Search grounding.
 
-    Note: Intentionally omits thinking_level, enable_affective_dialog, and proactivity.
-    Disables server-side automatic VAD so stage PA speakers never self-interrupt;
-    Push-to-Talk sends explicit activity_start / activity_end signals.
+    Intentionally omits thinking_level, enable_affective_dialog, and proactivity.
     """
+    tools = [types.Tool(google_search=types.GoogleSearch())] if enable_google_search else None
     return types.LiveConnectConfig(
         response_modalities=[types.Modality.AUDIO],
         output_audio_transcription=types.AudioTranscriptionConfig(),
         input_audio_transcription=types.AudioTranscriptionConfig(),
         realtime_input_config=types.RealtimeInputConfig(
             automatic_activity_detection=types.AutomaticActivityDetection(
-                disabled=True,
+                disabled=False,
+                start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_HIGH,
+                end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_HIGH,
+                prefix_padding_ms=100,
+                silence_duration_ms=450,
             ),
+            activity_handling=types.ActivityHandling.START_OF_ACTIVITY_INTERRUPTS,
         ),
+        tools=tools,
         system_instruction=types.Content(
             parts=[types.Part(text=system_instruction)],
         ),
@@ -96,7 +119,7 @@ def _mint_utterance_id(prefix: str = "utt") -> str:
 
 
 class GuideSession:
-    """Bidirectional Gemini Live session wrapper with epoch & barge-in gating."""
+    """Bidirectional Gemini Live session wrapper with hands-free VAD barge-in, grounding & epoch gating."""
 
     def __init__(
         self,
@@ -104,13 +127,16 @@ class GuideSession:
         primary_model: str | None = None,
         fallback_model: str = FALLBACK_LIVE_MODEL,
         system_instruction: str = SYSTEM_INSTRUCTION,
+        enable_google_search: bool = True,
     ) -> None:
         self._api_key = api_key if api_key is not None else os.getenv("GEMINI_API_KEY", "")
         self.primary_model = primary_model or os.getenv("GEMINI_LIVE_MODEL", PRIMARY_LIVE_MODEL)
         self.fallback_model = fallback_model
         self._system_instruction = system_instruction
+        self._enable_google_search = enable_google_search
 
         self.active_model: str = ""
+        self.grounding_enabled: bool = False
         self.epoch: int = 1
         self.utterance_id: str = ""
         self.turn_open: bool = False
@@ -127,6 +153,7 @@ class GuideSession:
         self._recv_task: asyncio.Task[None] | None = None
         self._running: bool = False
         self._ptt_active: bool = False
+        self._user_speech_active: bool = False
 
         # Per-utterance streaming accumulators
         self._seq: int = 0
@@ -137,7 +164,7 @@ class GuideSession:
         self._user_transcript_finalized: bool = False
 
     async def connect(self) -> str:
-        """Open a fresh Gemini Live session (primary model with automatic fallback)."""
+        """Open a fresh Gemini Live session (primary model with grounding + graceful fallbacks)."""
         if self._running and self._session is not None:
             return self.active_model
 
@@ -148,38 +175,54 @@ class GuideSession:
             api_key=self._api_key,
             http_options={"api_version": "v1beta"},
         )
-        config = build_live_connect_config(self._system_instruction)
 
-        candidates = [self.primary_model]
-        if self.fallback_model and self.fallback_model not in candidates:
-            candidates.append(self.fallback_model)
+        models = [self.primary_model]
+        if self.fallback_model and self.fallback_model not in models:
+            models.append(self.fallback_model)
+
+        search_modes = [True, False] if self._enable_google_search else [False]
+        attempts = [(m, use_search) for m in models for use_search in search_modes]
 
         last_error: Exception | None = None
-        for model_name in candidates:
+        for model_name, use_search in attempts:
+            config = build_live_connect_config(
+                system_instruction=self._system_instruction,
+                enable_google_search=use_search,
+            )
             try:
-                logger.info("Connecting to Gemini Live model: %s", model_name)
+                logger.info(
+                    "Connecting to Gemini Live model=%s google_search=%s",
+                    model_name,
+                    use_search,
+                )
                 cm = self._client.aio.live.connect(model=model_name, config=config)
                 session = await cm.__aenter__()
                 self._session_cm = cm
                 self._session = session
                 self.active_model = model_name
+                self.grounding_enabled = use_search
                 self._running = True
                 self._recv_task = asyncio.create_task(
                     self._receive_loop(),
                     name=f"gemini-live-recv-{model_name}",
                 )
-                logger.info("Connected to Gemini Live model: %s", model_name)
+                logger.info(
+                    "Connected to Gemini Live model=%s google_search=%s",
+                    model_name,
+                    use_search,
+                )
                 return self.active_model
             except Exception as exc:
                 last_error = exc
                 logger.warning(
-                    "Gemini Live connect failed for model %s: %s",
+                    "Gemini Live connect failed for model=%s google_search=%s: %s",
                     model_name,
+                    use_search,
                     exc,
                 )
 
         raise RuntimeError(
-            f"Failed to connect to Gemini Live models {candidates}: {last_error}"
+            f"Failed to connect to Gemini Live models {models}: {last_error}"
         ) from last_error
 
     async def close(self) -> None:
@@ -189,6 +232,7 @@ class GuideSession:
         self.awaiting_turn_start = False
         self.discard_superseded_turn = False
         self._ptt_active = False
+        self._user_speech_active = False
 
         if self._recv_task is not None:
             self._recv_task.cancel()
@@ -211,10 +255,12 @@ class GuideSession:
         await self._event_queue.put(None)
 
     def is_speaking_or_busy(self) -> bool:
-        """Return True while a model turn is pending, streaming, or still playing out."""
+        """Return True while a turn is pending, streaming, user is speaking, or audio is playing."""
         return bool(
             self.turn_open
             or self.awaiting_turn_start
+            or self._user_speech_active
+            or self._ptt_active
             or time.monotonic() < self.playback_ends_at
         )
 
@@ -236,6 +282,40 @@ class GuideSession:
     def _emit_nowait(self, event: ServerEvent) -> None:
         self._event_queue.put_nowait(event)
 
+    def _trigger_voice_barge_in(
+        self,
+        *,
+        reason: str = "voice_barge_in",
+        server_already_interrupted: bool = False,
+    ) -> None:
+        """Immediately bump epoch and flush local playback when natural user speech barges in."""
+        self.epoch += 1
+        self.utterance_id = _mint_utterance_id("voice")
+        self._emit_nowait(AudioClearEvent(epoch=self.epoch, reason=reason))
+
+        if server_already_interrupted:
+            self.discard_superseded_turn = False
+            self.turn_open = False
+        elif self.turn_open:
+            self.discard_superseded_turn = True
+        else:
+            self.discard_superseded_turn = False
+
+        self.playback_ends_at = time.monotonic()
+        self._user_speech_active = True
+        self.awaiting_turn_start = True
+        self._reset_model_accumulators()
+        self._reset_user_accumulators()
+        self._emit_nowait(
+            NarrationStartEvent(
+                epoch=self.epoch,
+                utterance_id=self.utterance_id,
+                kind=NarrationKind.qa,
+                poi_id=None,
+                name="Voice Q&A",
+            )
+        )
+
     async def reset_epoch(self, reason: str = "reset") -> int:
         """Bump epoch and clear browser audio without sending a new prompt."""
         async with self._turn_lock:
@@ -249,9 +329,38 @@ class GuideSession:
             self.awaiting_turn_start = False
             self.playback_ends_at = time.monotonic()
             self._ptt_active = False
+            self._user_speech_active = False
             self._reset_model_accumulators()
             self._reset_user_accumulators()
             return self.epoch
+
+    async def update_location_context(self, context_text: str) -> None:
+        """Silently inject live street & Places micro-context for richer grounded Q&A."""
+        if (
+            not context_text
+            or self._session is None
+            or self.turn_open
+            or self.awaiting_turn_start
+            or self._user_speech_active
+            or self._ptt_active
+        ):
+            return
+        async with self._turn_lock:
+            if (
+                self._session is None
+                or self.turn_open
+                or self.awaiting_turn_start
+                or self._user_speech_active
+                or self._ptt_active
+            ):
+                return
+            await self._session.send_client_content(
+                turns=types.Content(
+                    role="user",
+                    parts=[types.Part(text=f"[CONTEXT UPDATE]\n{context_text}")],
+                ),
+                turn_complete=False,
+            )
 
     async def narrate_poi(
         self,
@@ -261,10 +370,11 @@ class GuideSession:
         preference: UserPreference | None = None,
         kind: NarrationKind = NarrationKind.poi,
     ) -> str:
-        """Send a storytelling prompt for a POI or intro."""
+        """Send a storytelling prompt for a POI or walk intro."""
         async with self._turn_lock:
             self.utterance_id = _mint_utterance_id(kind.value)
             self._reset_model_accumulators()
+            self._user_speech_active = False
             self.awaiting_turn_start = True
 
             self._emit_nowait(
@@ -277,7 +387,8 @@ class GuideSession:
                 )
             )
 
-            parts = []
+            tag = "[WALK INTRO]" if kind == NarrationKind.intro else "[POI STORY]"
+            parts = [tag]
             if prompt_context:
                 parts.append(prompt_context)
             else:
@@ -322,20 +433,19 @@ class GuideSession:
         cue_text: str,
         reason: str = "navigation",
     ) -> tuple[int, str]:
-        """Immediately preempt current speech with a high-priority navigation cue."""
+        """Explicitly preempt current speech with an opt-in navigation cue."""
         async with self._turn_lock:
             self.epoch += 1
             self.utterance_id = _mint_utterance_id("nav")
             self._emit_nowait(AudioClearEvent(epoch=self.epoch, reason=reason))
 
-            # Only discard an in-flight superseded turn if one is actually open;
-            # when idle, setting discard_superseded_turn=True would swallow the new cue.
             if self.turn_open:
                 self.discard_superseded_turn = True
             else:
                 self.discard_superseded_turn = False
 
             self.playback_ends_at = time.monotonic()
+            self._user_speech_active = False
             self._reset_model_accumulators()
             self.awaiting_turn_start = True
 
@@ -364,7 +474,10 @@ class GuideSession:
             return self.epoch, self.utterance_id
 
     async def ptt_start(self) -> tuple[int, str]:
-        """Begin Push-to-Talk: preempt guide audio and send explicit activity_start."""
+        """Optional Push-to-Talk fallback: immediately preempt guide audio & open listener turn.
+
+        Note: Server automatic VAD is enabled, so we do NOT send `activity_start`.
+        """
         async with self._turn_lock:
             self.epoch += 1
             self.utterance_id = _mint_utterance_id("ptt")
@@ -377,19 +490,15 @@ class GuideSession:
 
             self.playback_ends_at = time.monotonic()
             self._ptt_active = True
+            self._user_speech_active = True
             self.awaiting_turn_start = False
             self._reset_model_accumulators()
             self._reset_user_accumulators()
-
-            if self._session is not None:
-                await self._session.send_realtime_input(
-                    activity_start=types.ActivityStart(),
-                )
             return self.epoch, self.utterance_id
 
     async def send_mic(self, pcm_bytes: bytes) -> None:
-        """Stream 16 kHz mono Int16 LE PCM microphone bytes during Push-to-Talk."""
-        if not pcm_bytes or not self._ptt_active or self._session is None:
+        """Stream 16 kHz mono Int16 LE PCM microphone bytes (hands-free continuous OR PTT)."""
+        if not pcm_bytes or self._session is None:
             return
         await self._session.send_realtime_input(
             audio=types.Blob(
@@ -399,7 +508,7 @@ class GuideSession:
         )
 
     async def ptt_end(self) -> None:
-        """End Push-to-Talk: send explicit activity_end and await model reply."""
+        """End Push-to-Talk fallback: flush Hybrid VAD (`audio_stream_end=True`) for fast reply."""
         async with self._turn_lock:
             if not self._ptt_active:
                 return
@@ -418,7 +527,7 @@ class GuideSession:
 
             if self._session is not None:
                 await self._session.send_realtime_input(
-                    activity_end=types.ActivityEnd(),
+                    audio_stream_end=True,
                 )
 
     async def events(self) -> AsyncIterator[ServerEvent]:
@@ -442,17 +551,46 @@ class GuideSession:
                 )
             )
 
+    def _handle_voice_activity(self, voice_activity: Any) -> None:
+        """Handle server-side VoiceActivity VAD signals for immediate hands-free barge-in."""
+        if voice_activity is None:
+            return
+        va_type = str(getattr(voice_activity, "voice_activity_type", "") or "").upper()
+        if "START" in va_type and not self._user_speech_active:
+            if self.turn_open or time.monotonic() < self.playback_ends_at:
+                self._trigger_voice_barge_in(reason="voice_barge_in")
+
     def _handle_server_content(self, content: Any) -> None:
-        """Process a single LiveServerContent message with epoch & superseded-turn gating."""
+        """Process a single LiveServerContent message with hands-free barge-in & epoch gating."""
         if content is None:
             return
 
-        # 1. Input transcription always belongs to the listener's current epoch/PTT turn,
-        #    even if an older model turn is still draining its interrupted boundary.
+        # 1. Input transcription belongs to the listener's speech.
+        #    If natural hands-free speech begins while model audio is still playing out,
+        #    immediately bump epoch and emit audio_clear so browser playback halts right away.
         input_tx = getattr(content, "input_transcription", None)
         if input_tx is not None:
             raw_text = getattr(input_tx, "text", None) or ""
             is_finished = bool(getattr(input_tx, "finished", False))
+            if raw_text and not self._user_speech_active:
+                if self.turn_open or time.monotonic() < self.playback_ends_at:
+                    self._trigger_voice_barge_in(reason="voice_barge_in")
+                elif not self._ptt_active:
+                    self._user_speech_active = True
+                    self.utterance_id = _mint_utterance_id("voice")
+                    self._reset_model_accumulators()
+                    self._reset_user_accumulators()
+                    self.awaiting_turn_start = True
+                    self._emit_nowait(
+                        NarrationStartEvent(
+                            epoch=self.epoch,
+                            utterance_id=self.utterance_id,
+                            kind=NarrationKind.qa,
+                            poi_id=None,
+                            name="Voice Q&A",
+                        )
+                    )
+
             if raw_text:
                 self._user_transcript = _merge_transcript(self._user_transcript, raw_text)
             if self._user_transcript.strip() and (raw_text or is_finished):
@@ -476,6 +614,13 @@ class GuideSession:
                 self.turn_open = False
             return
 
+        # Log grounding metadata when Google Search grounding contributes to Q&A
+        grounding_meta = getattr(content, "grounding_metadata", None)
+        if grounding_meta is not None:
+            queries = getattr(grounding_meta, "web_search_queries", None) or []
+            if queries:
+                logger.info("Gemini Live grounded Q&A search queries: %s", queries)
+
         # 3. Process ALL parts of model_turn (audio inline_data).
         model_turn = getattr(content, "model_turn", None)
         if model_turn is not None:
@@ -490,6 +635,7 @@ class GuideSession:
                         continue
 
                     self._finalize_user_transcript_if_needed()
+                    self._user_speech_active = False
                     self.turn_open = True
                     self.awaiting_turn_start = False
 
@@ -515,6 +661,7 @@ class GuideSession:
             is_finished = bool(getattr(output_tx, "finished", False))
             if raw_text:
                 self._finalize_user_transcript_if_needed()
+                self._user_speech_active = False
                 self.turn_open = True
                 self.awaiting_turn_start = False
                 self._model_transcript = _merge_transcript(self._model_transcript, raw_text)
@@ -531,12 +678,25 @@ class GuideSession:
                     )
                 )
 
-        # 5. Interruption signal from server (non-discarded turn).
+        # 5. Interruption signal from server (hands-free server VAD barge-in!).
         if getattr(content, "interrupted", False):
             # If we are still waiting for the NEW turn to start (zero audio/transcript
             # received for the active utterance), this interrupted signal belongs to a
             # previously superseded turn — do NOT cancel awaiting_turn_start!
-            if self.awaiting_turn_start and not self.turn_open and self._audio_bytes == 0 and not self._model_transcript:
+            if (
+                self.awaiting_turn_start
+                and not self.turn_open
+                and self._audio_bytes == 0
+                and not self._model_transcript
+            ):
+                return
+            if not self._user_speech_active and (
+                self.turn_open or time.monotonic() < self.playback_ends_at
+            ):
+                self._trigger_voice_barge_in(
+                    reason="voice_barge_in",
+                    server_already_interrupted=True,
+                )
                 return
             self.turn_open = False
             self.awaiting_turn_start = False
@@ -545,9 +705,7 @@ class GuideSession:
         # 6. Normal turn completion boundary.
         if getattr(content, "turn_complete", False):
             # Guard against stray empty turn_complete arriving immediately after an
-            # interrupt (e.g., Gemini sending interrupted=True followed 10 ms later by
-            # a 0ms turn_complete for the old superseded turn before the new nav/PTT
-            # turn has produced any audio or output transcript).
+            # interrupt before the new turn has produced any audio or output transcript.
             if (
                 self.awaiting_turn_start
                 and not self.turn_open
@@ -576,6 +734,7 @@ class GuideSession:
             audio_ms = int(round(self._audio_bytes / BYTES_PER_MS_OUT))
             self.turn_open = False
             self.awaiting_turn_start = False
+            self._user_speech_active = False
             self._emit_nowait(
                 TurnCompleteEvent(
                     epoch=self.epoch,
@@ -594,11 +753,13 @@ class GuideSession:
                     got_any = True
                     if not self._running:
                         break
+                    voice_activity = getattr(response, "voice_activity", None)
+                    if voice_activity is not None:
+                        self._handle_voice_activity(voice_activity)
                     content = getattr(response, "server_content", None)
                     if content is not None:
                         self._handle_server_content(content)
                 if not got_any and self._running:
-                    # Guard against tight spin if underlying iterator yields empty on close
                     await asyncio.sleep(0.05)
         except asyncio.CancelledError:
             raise
@@ -608,6 +769,7 @@ class GuideSession:
                 self._running = False
                 self.turn_open = False
                 self.awaiting_turn_start = False
+                self._user_speech_active = False
                 self._emit_nowait(
                     ErrorEvent(
                         code="gemini_live_disconnected",

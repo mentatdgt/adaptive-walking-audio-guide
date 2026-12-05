@@ -42,6 +42,7 @@
   const btnPause = document.getElementById("btnPause");
   const btnNav = document.getElementById("btnNav");
   const btnReset = document.getElementById("btnReset");
+  const btnHandsFree = document.getElementById("btnHandsFree");
   const btnPtt = document.getElementById("btnPtt");
   const btnClearLog = document.getElementById("btnClearLog");
 
@@ -84,13 +85,31 @@
   let navTriggeredAt = null;
   let navPendingFirstAudio = false;
 
-  // Mic / PTT State
+  // Mic / Hands-Free VAD + Optional PTT State
   let micStream = null;
   let micCtx = null;
   let micNode = null;
+  let handsFreeEnabled = true;
   let isPttDown = false;
   let micSampleQueue = [];
   const MIC_CHUNK_SAMPLES = 1600; // 100 ms at 16 kHz
+
+  function updateMicStatusUI() {
+    if (!micStream) return;
+    if (isPttDown) {
+      micStatus.textContent = "Mic: TRANSMITTING (PTT)";
+      micStatus.className = "mic-status mic-live";
+    } else if (handsFreeEnabled && wsConnected && sessionStarted) {
+      micStatus.textContent = "Mic: Hands-Free LIVE (16 kHz)";
+      micStatus.className = "mic-status mic-live";
+    } else if (handsFreeEnabled) {
+      micStatus.textContent = `Mic: Hands-Free Ready (${micCtx ? micCtx.sampleRate : 48000} Hz -> 16 kHz)`;
+      micStatus.className = "mic-status mic-ready";
+    } else {
+      micStatus.textContent = "Mic: PTT Fallback Mode";
+      micStatus.className = "mic-status mic-ready";
+    }
+  }
 
   // Map & Vector State
   let routePolylineCoords = [];
@@ -625,7 +644,7 @@
       const gain = playbackCtx.createGain();
       osc.type = "sine";
 
-      if (reason === "ptt") {
+      if (reason === "ptt" || reason === "voice_barge_in") {
         osc.frequency.setValueAtTime(620, now);
         osc.frequency.setValueAtTime(840, now + 0.038);
       } else {
@@ -848,7 +867,8 @@
   }
 
   function handleMicSamples(float32Chunk, sourceRate) {
-    if (!isPttDown || !wsConnected) return;
+    if (!wsConnected || !sessionStarted) return;
+    if (!handsFreeEnabled && !isPttDown) return;
     const resampled = resampleTo16k(float32Chunk, sourceRate);
     for (let i = 0; i < resampled.length; i++) {
       micSampleQueue.push(resampled[i]);
@@ -920,9 +940,8 @@
         micNode = processor;
       }
 
-      micStatus.textContent = `Mic: Ready (${micCtx.sampleRate} Hz -> 16 kHz)`;
-      micStatus.className = "mic-status mic-ready";
-      logEvent(`Microphone ready at ${micCtx.sampleRate} Hz`);
+      updateMicStatusUI();
+      logEvent(`Microphone ready at ${micCtx.sampleRate} Hz (hands-free=${handsFreeEnabled})`);
       return true;
     } catch (err) {
       micStatus.textContent = "Mic: Permission denied";
@@ -993,6 +1012,7 @@
       btnPtt.disabled = true;
       btnReset.disabled = true;
       btnPause.disabled = true;
+      updateMicStatusUI();
       logEvent("WebSocket closed");
     };
   }
@@ -1006,6 +1026,7 @@
         }
         modelPill.textContent = `model: ${msg.model || "--"}`;
         telemetryRun.textContent = msg.run_id || "--";
+        updateMicStatusUI();
         logEvent(`session_ready model=${msg.model} run=${msg.run_id} route=${msg.route}`);
         break;
 
@@ -1156,6 +1177,26 @@
     logEvent("Clicked Reset");
   });
 
+  btnHandsFree.addEventListener("click", async () => {
+    handsFreeEnabled = !handsFreeEnabled;
+    if (handsFreeEnabled) {
+      btnHandsFree.classList.add("handsfree-on");
+      btnHandsFree.querySelector(".btn-title").textContent = "Hands-Free Voice: ON";
+      btnHandsFree.querySelector(".btn-sub").textContent = "Speak naturally anytime to barge in & ask Q&A";
+      await initMicrophoneUpfront();
+      if (micCtx && micCtx.state === "suspended") {
+        await micCtx.resume();
+      }
+    } else {
+      btnHandsFree.classList.remove("handsfree-on");
+      btnHandsFree.querySelector(".btn-title").textContent = "Hands-Free Voice: OFF";
+      btnHandsFree.querySelector(".btn-sub").textContent = "Using Hold to Talk (PTT) fallback";
+      micSampleQueue = [];
+    }
+    updateMicStatusUI();
+    logEvent(`Hands-Free Voice toggled: ${handsFreeEnabled ? "ON" : "OFF"}`);
+  });
+
   btnClearLog.addEventListener("click", () => {
     eventLog.textContent = "";
   });
@@ -1174,8 +1215,7 @@
     isPttDown = true;
     micSampleQueue = [];
     btnPtt.classList.add("ptt-active");
-    micStatus.textContent = "Mic: TRANSMITTING (PTT)";
-    micStatus.className = "mic-status mic-live";
+    updateMicStatusUI();
     userCaptionText.textContent = "Listening...";
     sendJson({ type: "ptt", state: "down" });
     logEvent("PTT down -> streaming 16 kHz PCM");
@@ -1187,10 +1227,7 @@
     flushMicQueue(true);
     isPttDown = false;
     btnPtt.classList.remove("ptt-active");
-    micStatus.textContent = micCtx
-      ? `Mic: Ready (${micCtx.sampleRate} Hz -> 16 kHz)`
-      : "Mic: Ready";
-    micStatus.className = "mic-status mic-ready";
+    updateMicStatusUI();
     sendJson({ type: "ptt", state: "up" });
     logEvent("PTT up -> awaiting Gemini response");
   }

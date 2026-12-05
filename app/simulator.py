@@ -36,7 +36,15 @@ CHINATOWN_ANCHORS: list[tuple[float, float, int]] = [
     (1.28042, 103.84472, 3),  # Arriving at Maxwell Food Centre
 ]
 
-# Deterministic navigation barge-in checkpoints along the 24-step walk
+# Human-readable Chinatown street segment context for grounded Q&A micro-context
+CHINATOWN_SEGMENT_NAMES: dict[int, str] = {
+    0: "Pagoda Street heritage shophouses (near Chinatown MRT Exit A)",
+    1: "South Bridge Road near Sri Mariamman Temple",
+    2: "South Bridge Road past Sago Street & Buddha Tooth Relic Temple",
+    3: "Kadayanallur Street approaching Maxwell Food Centre",
+}
+
+# Optional route navigation landmarks (kept opt-in/explicit only; never auto-cut-in by default)
 CHINATOWN_NAV_EVENTS: dict[int, NavEvent] = {
     10: NavEvent(
         step=10,
@@ -137,16 +145,21 @@ class ChinatownSimulator:
         vector_engine: VectorEngine | None = None,
         total_steps: int = TOTAL_STEPS,
         tick_s: float = SIM_TICK_S,
+        auto_nav: bool = False,
     ) -> None:
         self.route = route
         self.total_steps = total_steps
         self.tick_s = tick_s
+        self.auto_nav = auto_nav
         self._vector_engine = vector_engine or VectorEngine()
         self._waypoints = _interpolate_waypoints(CHINATOWN_ANCHORS, self.total_steps)
         self._nav_events = dict(CHINATOWN_NAV_EVENTS)
 
         self.step: int = 0
         self.state: SimState = SimState.idle
+
+    def get_segment_label(self, segment: int) -> str:
+        return CHINATOWN_SEGMENT_NAMES.get(segment, "Chinatown, Singapore")
 
     def get_route_polyline(self) -> list[list[float]]:
         """Return the full walking route as [[lat, lon], ...] for map rendering."""
@@ -224,14 +237,18 @@ class ChinatownSimulator:
         return self._fix_for_step(max(1, self.step))
 
     def step_next(self) -> tuple[PositionFix, NavEvent | None]:
-        """Advance deterministically by 1 step (1..TOTAL_STEPS) and return (fix, nav_event)."""
+        """Advance deterministically by 1 step (1..TOTAL_STEPS) and return (fix, nav_event).
+
+        Automatic street-crossing/junction cut-ins are disabled by default (`auto_nav=False`)
+        so navigation cues remain opt-in/explicit only.
+        """
         if self.step >= self.total_steps:
             self.state = SimState.finished
             return self._fix_for_step(self.total_steps), None
 
         self.step += 1
         fix = self._fix_for_step(self.step)
-        nav_event = self.get_nav_event(self.step)
+        nav_event = self.get_nav_event(self.step) if self.auto_nav else None
 
         if self.step >= self.total_steps:
             self.state = SimState.finished

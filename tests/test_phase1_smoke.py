@@ -242,7 +242,9 @@ def test_live_connect_config_clean_instantiation() -> None:
     assert cfg.response_modalities is not None
     assert cfg.realtime_input_config is not None
     assert cfg.realtime_input_config.automatic_activity_detection is not None
-    assert cfg.realtime_input_config.automatic_activity_detection.disabled is True
+    assert cfg.realtime_input_config.automatic_activity_detection.disabled is False
+    assert cfg.tools is not None and len(cfg.tools) == 1
+    assert cfg.tools[0].google_search is not None
     assert cfg.output_audio_transcription is not None
     assert cfg.input_audio_transcription is not None
     # Forbidden parameters must remain unset
@@ -365,11 +367,12 @@ def test_ptt_preserves_user_transcription_while_discarding_superseded_model_turn
         _drain_queue(guide)
         assert guide.turn_open is True
 
-        # User presses PTT mid-speech
+        # User presses PTT fallback mid-speech
         epoch, ptt_utt = await guide.ptt_start()
         assert epoch == 2
         assert guide.discard_superseded_turn is True
-        assert any("activity_start" in req for req in fake_session.realtime_inputs)
+        # Automatic VAD is enabled, so PTT must NOT send activity_start
+        assert not any("activity_start" in req for req in fake_session.realtime_inputs)
         events = _drain_queue(guide)
         assert isinstance(events[0], AudioClearEvent)
         assert events[0].reason == "ptt"
@@ -394,7 +397,7 @@ def test_ptt_preserves_user_transcription_while_discarding_superseded_model_turn
         assert user_tx[0].final is True
 
         await guide.ptt_end()
-        assert any("activity_end" in req for req in fake_session.realtime_inputs)
+        assert any(req.get("audio_stream_end") is True for req in fake_session.realtime_inputs)
 
     asyncio.run(_run())
 
