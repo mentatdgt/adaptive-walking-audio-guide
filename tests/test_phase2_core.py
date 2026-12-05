@@ -588,3 +588,17 @@ def test_no_automatic_crossing_cut_in_during_walk() -> None:
             await session.close()
 
     asyncio.run(_run())
+
+
+def test_steering_preference_extractor_supports_cafes_and_history() -> None:
+    from app.session import extract_preference_update
+
+    pref, changed = extract_preference_update(
+        "Let's focus on cafes and local architecture history instead of temples.",
+        UserPreference(),
+    )
+    assert changed is True
+    assert "cafe" in pref.preferred_categories
+    assert "historical_landmark" in pref.preferred_categories
+    assert "hindu_temple" in pref.excluded_categories
+    assert "Prefer:" in pref.summary and "Skip:" in pref.summary

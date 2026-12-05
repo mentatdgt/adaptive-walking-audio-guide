@@ -44,7 +44,23 @@ html, body {
   transition: background-color 120ms ease, border-color 120ms ease;
 }
 
+.mode-banner.mode-companion,
 .mode-banner.mode-storytelling {
+  background: #102433;
+  border-bottom-color: #2f6b8a;
+}
+
+.mode-banner.mode-listening {
+  background: #112a46;
+  border-bottom-color: #38bdf8;
+}
+
+.mode-banner.mode-searching {
+  background: #1d2147;
+  border-bottom-color: #818cf8;
+}
+
+.mode-banner.mode-speaking {
   background: var(--story-bg);
   border-bottom-color: var(--story-border);
 }
@@ -85,9 +101,24 @@ html, body {
 }
 
 .mode-dot {
-  width: 13px;
-  height: 13px;
+  width: 12px;
+  height: 12px;
   border-radius: 50%;
+  background: #64b5f6;
+  box-shadow: 0 0 10px rgba(100, 181, 246, 0.7);
+}
+
+.mode-listening .mode-dot {
+  background: #38bdf8;
+  box-shadow: 0 0 12px #38bdf8;
+}
+
+.mode-searching .mode-dot {
+  background: #818cf8;
+  box-shadow: 0 0 12px #818cf8;
+}
+
+.mode-speaking .mode-dot {
   background: var(--story-accent);
   box-shadow: 0 0 12px var(--story-accent);
 }
@@ -95,6 +126,59 @@ html, body {
 .mode-navigation .mode-dot {
   background: var(--nav-accent);
   box-shadow: 0 0 14px var(--nav-accent);
+}
+
+.context-strip {
+  background: rgba(9, 13, 22, 0.58);
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.context-strip-inner {
+  max-width: 1520px;
+  margin: 0 auto;
+  padding: 7px 20px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 20px;
+  font-size: 13px;
+}
+
+.context-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.context-key {
+  font-size: 11px;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+}
+
+.context-val {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.context-pill {
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #dbeafe;
+}
+
+.context-pill.steering-active {
+  background: rgba(245, 158, 11, 0.18);
+  border-color: rgba(245, 158, 11, 0.65);
+  color: #fde68a;
 }
 
 .mode-label {

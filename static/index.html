@@ -7,17 +7,29 @@
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
-  <header id="modeBanner" class="mode-banner mode-storytelling" role="status" aria-live="assertive">
+  <header id="modeBanner" class="mode-banner mode-companion" role="status" aria-live="polite">
     <div class="mode-banner-inner">
       <div class="mode-left">
         <span class="mode-dot" id="modeDot"></span>
-        <span class="mode-label" id="modeLabel">STORYTELLING</span>
+        <span class="mode-label" id="modeLabel">COMPANION</span>
         <span class="mode-reason" id="modeReason">Chinatown, Singapore · Ready</span>
       </div>
       <div class="mode-right">
         <span class="pill" id="stepPill">Step 0 / 24</span>
         <span class="pill" id="connPill">DISCONNECTED</span>
         <span class="pill pill-model" id="modelPill">model: --</span>
+      </div>
+    </div>
+    <div class="context-strip" aria-label="Active Location and Steering Context">
+      <div class="context-strip-inner">
+        <span class="context-item">
+          <span class="context-key">Location</span>
+          <span class="context-val" id="contextLocation">Pagoda Street · Chinatown, Singapore</span>
+        </span>
+        <span class="context-item">
+          <span class="context-key">Steering</span>
+          <span class="context-pill" id="contextSteering">Open · All nearby landmarks</span>
+        </span>
       </div>
     </div>
   </header>
@@ -128,9 +140,9 @@
         </div>
 
         <div class="card">
-          <div class="card-label">User Preference</div>
-          <div class="pref-badge" id="prefBadge">Default (all Chinatown POIs)</div>
-          <div class="card-hint" id="prefTrigger">Speak via PTT to adapt live</div>
+          <div class="card-label">Steering &amp; Preference</div>
+          <div class="pref-badge" id="prefBadge">Open · All nearby landmarks</div>
+          <div class="card-hint" id="prefTrigger">Speak naturally to adjust focus (food, cafes, history, skip categories)</div>
         </div>
       </div>
 

@@ -18,11 +18,19 @@
   const IN_SAMPLE_RATE = 16000;
   const PLAYBACK_LEAD_S = 0.1;
   const CHINATOWN_CENTER = { lat: 1.2820, lng: 103.8446 };
+  const SEGMENT_LABELS = {
+    0: "Pagoda Street heritage shophouses",
+    1: "South Bridge Rd · Sri Mariamman area",
+    2: "South Bridge Rd · Sago St & Temple block",
+    3: "Kadayanallur St · Maxwell Food Centre",
+  };
 
   // DOM Elements
   const modeBanner = document.getElementById("modeBanner");
   const modeLabel = document.getElementById("modeLabel");
   const modeReason = document.getElementById("modeReason");
+  const contextLocation = document.getElementById("contextLocation");
+  const contextSteering = document.getElementById("contextSteering");
   const stepPill = document.getElementById("stepPill");
   const connPill = document.getElementById("connPill");
   const modelPill = document.getElementById("modelPill");
@@ -72,7 +80,10 @@
   let currentEpoch = 0;
   let lastUtteranceId = "";
   let currentMode = "STORYTELLING";
+  let companionActivity = "COMPANION"; // COMPANION | LISTENING | SEARCHING | SPEAKING
+  let companionDetail = "Chinatown, Singapore · Ready";
   let activeNarrationKind = "";
+  let activeNarrationName = "";
   let activePoiId = null;
 
   const activeSources = new Set();
@@ -142,17 +153,64 @@
     connPill.className = "pill" + (stateClass ? ` ${stateClass}` : "");
   }
 
+  const BANNER_CLASSES = [
+    "mode-companion",
+    "mode-listening",
+    "mode-searching",
+    "mode-speaking",
+    "mode-navigation",
+  ];
+
+  function renderHeaderState() {
+    modeBanner.classList.remove(...BANNER_CLASSES, "mode-storytelling");
+    if (currentMode === "NAVIGATION") {
+      modeBanner.classList.add("mode-navigation");
+      modeLabel.textContent = "NAVIGATION";
+      modeReason.textContent = companionDetail || "Manual navigation alert";
+      return;
+    }
+
+    const activity = companionActivity || "COMPANION";
+    modeLabel.textContent = activity;
+    modeReason.textContent = companionDetail || "Chinatown, Singapore";
+
+    if (activity === "LISTENING") {
+      modeBanner.classList.add("mode-listening");
+    } else if (activity === "SEARCHING") {
+      modeBanner.classList.add("mode-searching");
+    } else if (activity === "SPEAKING") {
+      modeBanner.classList.add("mode-speaking");
+    } else {
+      modeBanner.classList.add("mode-companion");
+    }
+  }
+
+  function setCompanionActivity(activity, detail) {
+    companionActivity = activity;
+    if (typeof detail === "string") {
+      companionDetail = detail;
+    }
+    renderHeaderState();
+  }
+
   function setModeUI(mode, reason) {
     currentMode = mode;
-    modeLabel.textContent = mode;
-    modeReason.textContent = reason || "";
     if (mode === "NAVIGATION") {
-      modeBanner.classList.remove("mode-storytelling");
-      modeBanner.classList.add("mode-navigation");
+      companionDetail = reason === "force_nav" ? "Manual safety cue" : (reason || "Navigation alert");
+    } else if (activeSources.size > 0) {
+      companionActivity = "SPEAKING";
+      companionDetail = activeNarrationName || "Guide audio active";
+    } else if (isPttDown) {
+      companionActivity = "LISTENING";
+      companionDetail = "Push-to-Talk active";
     } else {
-      modeBanner.classList.remove("mode-navigation");
-      modeBanner.classList.add("mode-storytelling");
+      companionActivity = "COMPANION";
+      companionDetail =
+        wsConnected && sessionStarted && handsFreeEnabled
+          ? "Chinatown, Singapore · Hands-free listening"
+          : "Chinatown, Singapore · Ready";
     }
+    renderHeaderState();
     updateWedgeStyle();
     renderFallbackMap();
   }
@@ -175,18 +233,27 @@
     const preferred = pref.preferred_categories || [];
     const excluded = pref.excluded_categories || [];
     if (preferred.length === 0 && excluded.length === 0 && !pref.summary) {
-      prefBadge.textContent = "Default (all Chinatown POIs)";
+      prefBadge.textContent = "Open · All nearby landmarks";
       prefBadge.classList.remove("pref-adapted");
-      prefTrigger.textContent = "Speak via PTT to adapt live";
+      prefTrigger.textContent = "Speak naturally to adjust focus (food, cafes, history, skip categories)";
+      if (contextSteering) {
+        contextSteering.textContent = "Open · All nearby landmarks";
+        contextSteering.classList.remove("steering-active");
+      }
       return;
     }
     const parts = [];
     if (preferred.length > 0) parts.push(`Prefer: ${preferred.join(", ")}`);
     if (excluded.length > 0) parts.push(`Skip: ${excluded.join(", ")}`);
-    prefBadge.textContent = pref.summary || parts.join(" · ");
+    const labelText = pref.summary || parts.join(" · ");
+    prefBadge.textContent = labelText;
     prefBadge.classList.add("pref-adapted");
+    if (contextSteering) {
+      contextSteering.textContent = labelText;
+      contextSteering.classList.add("steering-active");
+    }
     if (triggerText) {
-      prefTrigger.textContent = `Trigger: "${triggerText}"`;
+      prefTrigger.textContent = `Updated from: "${triggerText}"`;
     }
   }
 
@@ -358,6 +425,10 @@
   function updateMapPosition(fix) {
     latestFix = fix;
     gpsReadout.textContent = `Heading ${Math.round(fix.heading_deg)}° · ${Number(fix.speed_mps).toFixed(1)} m/s`;
+    if (contextLocation) {
+      const segName = SEGMENT_LABELS[fix.segment] || "Chinatown, Singapore";
+      contextLocation.textContent = `${segName} · Step ${fix.step}/${fix.total_steps}`;
+    }
 
     if (fix.step === 1) {
       walkedTrailCoords = [[fix.lat, fix.lon]];
@@ -720,6 +791,12 @@
     const clearRounded = Math.max(0, Math.round(clearMs * 10) / 10);
     metricClearMs.textContent = `${clearRounded} ms`;
 
+    if (msg.reason === "voice_barge_in" || msg.reason === "ptt") {
+      setCompanionActivity("LISTENING", msg.reason === "ptt" ? "Push-to-Talk active" : "Voice detected");
+    } else if (currentMode !== "NAVIGATION") {
+      setCompanionActivity("COMPANION", "Audio cleared");
+    }
+
     sendJson({
       type: "playback",
       epoch: msg.epoch,
@@ -748,6 +825,12 @@
         state: "drained",
         client_ms: Math.round(performance.now()),
       });
+      if (currentMode !== "NAVIGATION" && !isPttDown) {
+        setCompanionActivity(
+          "COMPANION",
+          handsFreeEnabled ? "Hands-free listening · Ready" : "Ready"
+        );
+      }
       logEvent(`playback drained epoch=${epoch} utt=${utteranceId}`);
     }
   }
@@ -800,6 +883,9 @@
 
     if (!startedUtterances.has(msg.utterance_id)) {
       startedUtterances.add(msg.utterance_id);
+      if (currentMode !== "NAVIGATION") {
+        setCompanionActivity("SPEAKING", activeNarrationName || "Guide response");
+      }
       sendJson({
         type: "playback",
         epoch: msg.epoch,
@@ -1061,11 +1147,17 @@
         if (msg.epoch < currentEpoch) return;
         currentEpoch = msg.epoch;
         activeNarrationKind = msg.kind || "";
+        activeNarrationName = msg.name || "";
         activePoiId = msg.poi_id || null;
         lastUtteranceId = msg.utterance_id;
         telemetryEpoch.textContent = String(currentEpoch);
         telemetryUtterance.textContent = msg.utterance_id;
         narrationLabel.textContent = `${(msg.kind || "").toUpperCase()} · ${msg.name || ""}`;
+        if (msg.kind === "qa") {
+          setCompanionActivity("SEARCHING", "Checking live context & grounding");
+        } else if (msg.kind !== "nav" && currentMode !== "NAVIGATION") {
+          setCompanionActivity("SPEAKING", msg.name || "Nearby landmark");
+        }
         if (msg.kind !== "qa") {
           modelCaptionText.textContent = "...";
         }
@@ -1089,6 +1181,12 @@
         }
         if (msg.role === "user") {
           userCaptionText.textContent = msg.text || "";
+          if (currentMode !== "NAVIGATION") {
+            setCompanionActivity(
+              msg.final ? "SEARCHING" : "LISTENING",
+              msg.final ? "Researching answer..." : "Hearing your question..."
+            );
+          }
         } else {
           modelCaptionText.textContent = msg.text || "";
         }
@@ -1162,9 +1260,13 @@
     metricClearMs.textContent = "-- ms";
     metricNavFirstMs.textContent = "-- ms";
     gpsReadout.textContent = "Heading --° · -- m/s";
-    userCaptionText.textContent = 'Hold "Hold to Talk (PTT)" to steer your walking guide.';
+    if (contextLocation) {
+      contextLocation.textContent = "Pagoda Street · Chinatown, Singapore";
+    }
+    userCaptionText.textContent = "Just speak naturally anytime (or hold PTT) to ask questions or steer your guide.";
     modelCaptionText.textContent = 'Reset complete. Click "Play Walk" to start again.';
     narrationLabel.textContent = "Reset";
+    setCompanionActivity("COMPANION", "Chinatown, Singapore · Reset");
     updateStepUI(0, "idle");
     updateMapCandidates([]);
     if (gMapsReady) {
@@ -1216,6 +1318,7 @@
     micSampleQueue = [];
     btnPtt.classList.add("ptt-active");
     updateMicStatusUI();
+    setCompanionActivity("LISTENING", "Push-to-Talk active");
     userCaptionText.textContent = "Listening...";
     sendJson({ type: "ptt", state: "down" });
     logEvent("PTT down -> streaming 16 kHz PCM");
@@ -1228,6 +1331,7 @@
     isPttDown = false;
     btnPtt.classList.remove("ptt-active");
     updateMicStatusUI();
+    setCompanionActivity("SEARCHING", "Checking live context & grounding");
     sendJson({ type: "ptt", state: "up" });
     logEvent("PTT up -> awaiting Gemini response");
   }

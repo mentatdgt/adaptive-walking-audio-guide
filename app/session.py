@@ -67,6 +67,8 @@ SendEventFn = Callable[[ServerEvent], Awaitable[None]]
 TEMPLE_CATEGORIES = ["hindu_temple", "buddhist_temple", "shinto_shrine"]
 FOOD_CATEGORIES = ["food_court", "market"]
 MUSEUM_CATEGORIES = ["museum"]
+CAFE_CATEGORIES = ["cafe"]
+HISTORY_CATEGORIES = ["historical_landmark", "historical_place", "cultural_landmark"]
 
 _NEGATION_RE = re.compile(
     r"\b(enough|skip|no more|avoid|tired of|less|don'?t|do not|stop|done with|sick of|rather not|not interested)\b",
@@ -81,6 +83,8 @@ _FOOD_NEGATION_RE = re.compile(
     r"\b(enough|skip|no more|avoid|don'?t|stop|done with)\b[^.?!,;]{0,25}\b(food|hawker|eat|eating|market)\b",
     re.IGNORECASE,
 )
+_CAFE_RE = re.compile(r"\b(cafe|cafes|coffee|kopi|kopitiam|tea house|teahouse|espresso|bakery)\b", re.IGNORECASE)
+_HISTORY_RE = re.compile(r"\b(history|historical|heritage|architecture|architectural|shophouse|shophouses|origins)\b", re.IGNORECASE)
 _MUSEUM_RE = re.compile(r"\b(museum|museums|gallery|galleries)\b", re.IGNORECASE)
 
 PHASE1_CHINATOWN_INTRO_PROMPT = (
@@ -130,6 +134,8 @@ def extract_preference_update(
     has_negation = bool(_NEGATION_RE.search(cleaned))
     has_food = bool(_FOOD_RE.search(cleaned))
     has_food_negation = bool(_FOOD_NEGATION_RE.search(cleaned))
+    has_cafe = bool(_CAFE_RE.search(cleaned))
+    has_history = bool(_HISTORY_RE.search(cleaned))
     has_museum = bool(_MUSEUM_RE.search(cleaned))
 
     # Avoid temples / shrines (e.g., "I've seen enough temples. Tell me about food instead.")
@@ -162,6 +168,24 @@ def extract_preference_update(
         if new_excluded != excluded or new_preferred != preferred:
             excluded = new_excluded
             preferred = new_preferred
+            changed = True
+
+    # Cafe / coffee / tea steering
+    if has_cafe and not has_negation:
+        new_preferred = _dedupe_extend(preferred, CAFE_CATEGORIES)
+        new_excluded = [c for c in excluded if c not in CAFE_CATEGORIES]
+        if new_preferred != preferred or new_excluded != excluded:
+            preferred = new_preferred
+            excluded = new_excluded
+            changed = True
+
+    # History / heritage / architecture steering
+    if has_history and not has_negation:
+        new_preferred = _dedupe_extend(preferred, HISTORY_CATEGORIES)
+        new_excluded = [c for c in excluded if c not in HISTORY_CATEGORIES]
+        if new_preferred != preferred or new_excluded != excluded:
+            preferred = new_preferred
+            excluded = new_excluded
             changed = True
 
     # Optional museum preference
