@@ -510,6 +510,29 @@ class WalkSession:
                 reason="force_nav",
             )
 
+        elif msg.action == "voice_barge_in":
+            if not self._connected:
+                return
+            self._cancel_nav_timers()
+            self._active_nav_epoch = None
+            self._active_nav_utterance_id = None
+            self._nav_audio_started = False
+            if isinstance(self.guide, GuideSession):
+                epoch, _ = await self.guide.voice_barge_in(source="client_speech_onset")
+            else:
+                epoch, _ = await self.guide.ptt_start()
+            self.checkpoint.epoch = epoch
+            if self.checkpoint.mode != AudioMode.STORYTELLING:
+                self.checkpoint.mode = AudioMode.STORYTELLING
+                await self._emit(
+                    ModeEvent(
+                        mode=AudioMode.STORYTELLING,
+                        reason="voice_barge_in",
+                        epoch=epoch,
+                    )
+                )
+                await self._maybe_save_checkpoint()
+
         elif msg.action == "reset":
             await self._reset_run(reason="reset", new_route=None)
 

@@ -287,10 +287,18 @@ class GuideSession:
         *,
         reason: str = "voice_barge_in",
         server_already_interrupted: bool = False,
-    ) -> None:
+        source: str = "vad",
+    ) -> tuple[int, str]:
         """Immediately bump epoch and flush local playback when natural user speech barges in."""
         self.epoch += 1
         self.utterance_id = _mint_utterance_id("voice")
+        logger.info(
+            "Hands-free voice barge-in triggered (source=%s, epoch=%d, utt=%s, turn_open=%s)",
+            source,
+            self.epoch,
+            self.utterance_id,
+            self.turn_open,
+        )
         self._emit_nowait(AudioClearEvent(epoch=self.epoch, reason=reason))
 
         if server_already_interrupted:
@@ -315,6 +323,18 @@ class GuideSession:
                 name="Voice Q&A",
             )
         )
+        return self.epoch, self.utterance_id
+
+    async def voice_barge_in(self, source: str = "client_speech_onset") -> tuple[int, str]:
+        """Async entry point for client-detected hands-free speech onset during active playback."""
+        async with self._turn_lock:
+            if self._user_speech_active:
+                return self.epoch, self.utterance_id
+            return self._trigger_voice_barge_in(
+                reason="voice_barge_in",
+                server_already_interrupted=False,
+                source=source,
+            )
 
     async def reset_epoch(self, reason: str = "reset") -> int:
         """Bump epoch and clear browser audio without sending a new prompt."""
@@ -552,13 +572,17 @@ class GuideSession:
             )
 
     def _handle_voice_activity(self, voice_activity: Any) -> None:
-        """Handle server-side VoiceActivity VAD signals for immediate hands-free barge-in."""
+        """Handle server-side VoiceActivity / VadSignal messages for immediate hands-free barge-in."""
         if voice_activity is None:
             return
-        va_type = str(getattr(voice_activity, "voice_activity_type", "") or "").upper()
-        if "START" in va_type and not self._user_speech_active:
-            if self.turn_open or time.monotonic() < self.playback_ends_at:
-                self._trigger_voice_barge_in(reason="voice_barge_in")
+        va_type = str(
+            getattr(voice_activity, "voice_activity_type", None)
+            or getattr(voice_activity, "vad_signal_type", None)
+            or ""
+        ).upper()
+        if ("START" in va_type or va_type.endswith("SOS")) and not self._user_speech_active:
+            if self.turn_open or self.awaiting_turn_start or time.monotonic() < self.playback_ends_at:
+                self._trigger_voice_barge_in(reason="voice_barge_in", source=f"server_vad:{va_type}")
 
     def _handle_server_content(self, content: Any) -> None:
         """Process a single LiveServerContent message with hands-free barge-in & epoch gating."""
@@ -573,8 +597,8 @@ class GuideSession:
             raw_text = getattr(input_tx, "text", None) or ""
             is_finished = bool(getattr(input_tx, "finished", False))
             if raw_text and not self._user_speech_active:
-                if self.turn_open or time.monotonic() < self.playback_ends_at:
-                    self._trigger_voice_barge_in(reason="voice_barge_in")
+                if self.turn_open or self.awaiting_turn_start or time.monotonic() < self.playback_ends_at:
+                    self._trigger_voice_barge_in(reason="voice_barge_in", source="input_transcription")
                 elif not self._ptt_active:
                     self._user_speech_active = True
                     self.utterance_id = _mint_utterance_id("voice")
@@ -696,6 +720,7 @@ class GuideSession:
                 self._trigger_voice_barge_in(
                     reason="voice_barge_in",
                     server_already_interrupted=True,
+                    source="server_interrupted",
                 )
                 return
             self.turn_open = False
@@ -756,6 +781,9 @@ class GuideSession:
                     voice_activity = getattr(response, "voice_activity", None)
                     if voice_activity is not None:
                         self._handle_voice_activity(voice_activity)
+                    vad_signal = getattr(response, "voice_activity_detection_signal", None)
+                    if vad_signal is not None:
+                        self._handle_voice_activity(vad_signal)
                     content = getattr(response, "server_content", None)
                     if content is not None:
                         self._handle_server_content(content)

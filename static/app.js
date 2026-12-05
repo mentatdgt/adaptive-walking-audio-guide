@@ -103,7 +103,14 @@
   let handsFreeEnabled = true;
   let isPttDown = false;
   let micSampleQueue = [];
-  const MIC_CHUNK_SAMPLES = 1600; // 100 ms at 16 kHz
+  const MIC_CHUNK_SAMPLES = 640; // 40 ms at 16 kHz for responsive hands-free VAD
+  const BARGE_IN_RMS_THRESHOLD = 0.032;
+  const BARGE_IN_HOLD_MS = 140;
+  const BARGE_IN_COOLDOWN_MS = 700;
+  let speechOnsetAccumMs = 0;
+  let lastBargeInAt = 0;
+  let bargeInBlockedEpoch = -1;
+  let micFirstChunkLogged = false;
 
   function updateMicStatusUI() {
     if (!micStream) return;
@@ -740,15 +747,8 @@
     } catch (_) {}
   }
 
-  function handleAudioClear(msg) {
-    const prevUtterance = lastUtteranceId;
-    if (msg.epoch > currentEpoch) {
-      currentEpoch = msg.epoch;
-    }
-    telemetryEpoch.textContent = String(currentEpoch);
-
+  function stopLocalAudioPlayback(playChimeReason) {
     const t0 = performance.now();
-
     if (playbackCtx && masterGain) {
       const oldGain = masterGain;
       const oldSources = Array.from(activeSources);
@@ -784,10 +784,44 @@
         } catch (_) {}
       }, 30);
 
-      playInterruptChime(msg.reason);
+      // Skip chime during hands-free voice_barge_in to avoid acoustic echo into live mic
+      if (playChimeReason && playChimeReason !== "voice_barge_in") {
+        playInterruptChime(playChimeReason);
+      }
     }
+    return performance.now() - t0;
+  }
 
-    const clearMs = performance.now() - t0;
+  function triggerLocalHandsFreeBargeIn(rms) {
+    const nowMs = performance.now();
+    if (nowMs - lastBargeInAt < BARGE_IN_COOLDOWN_MS) return;
+    lastBargeInAt = nowMs;
+    speechOnsetAccumMs = 0;
+    bargeInBlockedEpoch = currentEpoch;
+
+    const clearMs = stopLocalAudioPlayback(null);
+    const clearRounded = Math.max(0, Math.round(clearMs * 10) / 10);
+    metricClearMs.textContent = `${clearRounded} ms`;
+    setCompanionActivity("LISTENING", "Hands-free voice detected");
+    userCaptionText.textContent = "Listening...";
+
+    logEvent(
+      `hands-free speech onset (rms=${rms.toFixed(3)}) -> local clear=${clearRounded}ms, blocking epoch<=${bargeInBlockedEpoch}, sending voice_barge_in`
+    );
+    sendJson({ type: "control", action: "voice_barge_in" });
+  }
+
+  function handleAudioClear(msg) {
+    const prevUtterance = lastUtteranceId;
+    if (msg.epoch > currentEpoch) {
+      currentEpoch = msg.epoch;
+    }
+    if (msg.epoch > bargeInBlockedEpoch) {
+      bargeInBlockedEpoch = -1;
+    }
+    telemetryEpoch.textContent = String(currentEpoch);
+
+    const clearMs = stopLocalAudioPlayback(msg.reason);
     const clearRounded = Math.max(0, Math.round(clearMs * 10) / 10);
     metricClearMs.textContent = `${clearRounded} ms`;
 
@@ -836,8 +870,8 @@
   }
 
   function schedulePcmChunk(msg) {
-    if (msg.epoch < currentEpoch) {
-      return; // Strict epoch gate
+    if (msg.epoch < currentEpoch || msg.epoch <= bargeInBlockedEpoch) {
+      return; // Strict epoch gate (also blocks old epoch during local barge-in flush)
     }
     if (!playbackCtx || !masterGain) return;
 
@@ -949,13 +983,46 @@
       const slice = micSampleQueue.splice(0, take);
       const pcm_b64 = float32ToInt16Base64(slice);
       sendJson({ type: "mic_audio", pcm_b64 });
+      if (!micFirstChunkLogged) {
+        micFirstChunkLogged = true;
+        logEvent(
+          `Mic streaming active: sending 16 kHz PCM chunks (handsFree=${handsFreeEnabled})`
+        );
+      }
     }
+  }
+
+  function computeRms(samples) {
+    if (!samples || samples.length === 0) return 0;
+    let sumSq = 0;
+    for (let i = 0; i < samples.length; i++) {
+      sumSq += samples[i] * samples[i];
+    }
+    return Math.sqrt(sumSq / samples.length);
   }
 
   function handleMicSamples(float32Chunk, sourceRate) {
     if (!wsConnected || !sessionStarted) return;
     if (!handsFreeEnabled && !isPttDown) return;
+
     const resampled = resampleTo16k(float32Chunk, sourceRate);
+
+    // Local hands-free speech-onset barge-in while guide audio is actively playing
+    if (handsFreeEnabled && !isPttDown && activeSources.size > 0) {
+      const rms = computeRms(resampled);
+      const frameMs = (resampled.length / IN_SAMPLE_RATE) * 1000;
+      if (rms >= BARGE_IN_RMS_THRESHOLD) {
+        speechOnsetAccumMs += frameMs;
+        if (speechOnsetAccumMs >= BARGE_IN_HOLD_MS) {
+          triggerLocalHandsFreeBargeIn(rms);
+        }
+      } else {
+        speechOnsetAccumMs = Math.max(0, speechOnsetAccumMs - frameMs * 0.5);
+      }
+    } else {
+      speechOnsetAccumMs = 0;
+    }
+
     for (let i = 0; i < resampled.length; i++) {
       micSampleQueue.push(resampled[i]);
     }
@@ -1107,6 +1174,11 @@
     switch (msg.type) {
       case "session_ready":
         sessionStarted = true;
+        bargeInBlockedEpoch = -1;
+        micFirstChunkLogged = false;
+        if (micCtx && micCtx.state === "suspended") {
+          micCtx.resume().catch(() => {});
+        }
         if (msg.config && msg.config.total_steps) {
           totalSteps = msg.config.total_steps;
         }
@@ -1232,6 +1304,9 @@
   btnPlay.addEventListener("click", async () => {
     await ensurePlaybackContext();
     await initMicrophoneUpfront();
+    if (micCtx && micCtx.state === "suspended") {
+      await micCtx.resume();
+    }
     connectWebSocketAndPlay();
   });
 

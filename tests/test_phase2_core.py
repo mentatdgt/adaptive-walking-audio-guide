@@ -602,3 +602,78 @@ def test_steering_preference_extractor_supports_cafes_and_history() -> None:
     assert "historical_landmark" in pref.preferred_categories
     assert "hindu_temple" in pref.excluded_categories
     assert "Prefer:" in pref.summary and "Skip:" in pref.summary
+
+
+def test_client_voice_barge_in_control_and_vad_signal_interrupt_playback() -> None:
+    """Verify both client speech-onset voice_barge_in and server vad_signal emit audio_clear + epoch bump."""
+
+    async def _run() -> None:
+        emitted: list[ServerEvent] = []
+
+        async def capture(ev: ServerEvent) -> None:
+            emitted.append(ev)
+
+        guide = GuideSession(api_key="test-key")
+        fake_live = FakeLiveSession()
+
+        async def fake_connect() -> str:
+            guide._session = fake_live
+            guide.active_model = "gemini-4-live"
+            guide._running = True
+            return guide.active_model
+
+        guide.connect = fake_connect  # type: ignore[method-assign]
+
+        session = WalkSession(
+            send_event=capture,
+            guide=guide,
+            places_client=PlacesClient(api_key=""),
+            state_store=FirestoreStore(use_firestore=False),
+            auto_start_sim=False,
+        )
+        try:
+            await session.handle_message(StartMessage(route="chinatown"))
+            # Intro starts generating PCM in epoch 1
+            guide._handle_server_content(
+                _make_server_content(pcm_bytes=b"\x01\x02" * 4800, output_text="Welcome to Pagoda Street...")
+            )
+            await asyncio.sleep(0.02)
+            assert guide.epoch == 1
+            assert guide.turn_open is True
+
+            # 1. Client detects hands-free speech onset during active playback -> sends voice_barge_in
+            await session.handle_message(ControlMessage(action="voice_barge_in"))
+            await asyncio.sleep(0.02)
+
+            assert guide.epoch == 2
+            assert guide.discard_superseded_turn is True
+            assert any(
+                getattr(e, "type", None) == "audio_clear"
+                and e.epoch == 2
+                and e.reason == "voice_barge_in"
+                for e in emitted
+            )
+
+            # Old turn completes silently and new turn finishes
+            guide._handle_server_content(_make_server_content(interrupted=True))
+            guide._handle_server_content(
+                _make_server_content(pcm_bytes=b"\x03\x04" * 4800, output_text="Here are great cafes nearby.")
+            )
+            await asyncio.sleep(0.02)
+            assert guide.turn_open is True
+            assert guide._user_speech_active is False
+
+            # 2. Server-side voice_activity_detection_signal (VAD_SIGNAL_TYPE_SOS) also triggers barge-in
+            guide._handle_voice_activity(SimpleNamespace(vad_signal_type="VAD_SIGNAL_TYPE_SOS"))
+            await asyncio.sleep(0.02)
+            assert guide.epoch == 3
+            assert any(
+                getattr(e, "type", None) == "audio_clear"
+                and e.epoch == 3
+                and e.reason == "voice_barge_in"
+                for e in emitted
+            )
+        finally:
+            await session.close()
+
+    asyncio.run(_run())
