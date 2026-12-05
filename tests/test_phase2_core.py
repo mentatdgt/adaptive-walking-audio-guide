@@ -931,3 +931,70 @@ def test_finished_generation_unsolicited_turn_and_async_audio_clear_ordering() -
             await session.close()
 
     asyncio.run(_run())
+
+
+def test_buffered_location_context_flushes_on_turn_complete_ignoring_playback_tail() -> None:
+    """Verify live GPS/Places updates are buffered while busy and flush on TurnCompleteEvent."""
+
+    async def _run() -> None:
+        emitted: list[ServerEvent] = []
+
+        async def capture(ev: ServerEvent) -> None:
+            emitted.append(ev)
+
+        guide = GuideSession(api_key="test-key")
+        fake_live = FakeLiveSession()
+
+        async def fake_connect() -> str:
+            guide._session = fake_live
+            guide.active_model = "gemini-4-live"
+            guide._running = True
+            return guide.active_model
+
+        guide.connect = fake_connect  # type: ignore[method-assign]
+
+        session = WalkSession(
+            send_event=capture,
+            guide=guide,
+            places_client=PlacesClient(api_key=""),
+            state_store=FirestoreStore(use_firestore=False),
+            auto_start_sim=False,
+        )
+        try:
+            await session.handle_message(StartMessage(route="chinatown"))
+
+            # Model is mid-speech when walker advances to step 12 -> snapshot buffered, not dropped
+            guide._handle_server_content(
+                _make_server_content(pcm_bytes=b"\x01\x02" * 24000, output_text="Pagoda Street story...")
+            )
+            await asyncio.sleep(0.02)
+            assert guide.turn_open is True
+
+            fix_mid = PositionFix(
+                step=12,
+                total_steps=24,
+                segment=2,
+                lat=1.2816,
+                lon=103.8442,
+                heading_deg=180.0,
+                speed_mps=1.3,
+                wedge=session.vector_engine.compute_wedge_polygon(1.2816, 103.8442, 180.0),
+            )
+            await session.on_position_fix(fix_mid)
+            assert session._pending_location_context is not None
+            assert "step 12/24" in session._pending_location_context
+
+            # Turn completes while browser playback_ends_at is still in the future -> flushes cleanly!
+            guide._handle_server_content(_make_server_content(turn_complete=True))
+            await asyncio.sleep(0.03)
+            assert session._pending_location_context is None
+            assert any(
+                "[CONTEXT UPDATE]" in str(req["turns"])
+                and "step 12/24" in str(req["turns"])
+                and req["turn_complete"] is False
+                for req in fake_live.client_contents
+            )
+        finally:
+            await session.close()
+
+    asyncio.run(_run())

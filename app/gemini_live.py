@@ -498,8 +498,8 @@ class GuideSession:
             self._reset_user_accumulators()
             return self.epoch
 
-    async def update_location_context(self, context_text: str) -> None:
-        """Silently inject live street & Places micro-context for richer grounded Q&A."""
+    async def update_location_context(self, context_text: str) -> bool:
+        """Silently inject live street & Places micro-context whenever Gemini server is idle (ignores playback_ends_at)."""
         if (
             not context_text
             or self._session is None
@@ -510,7 +510,7 @@ class GuideSession:
             or self._user_speech_active
             or self._ptt_active
         ):
-            return
+            return False
         async with self._turn_lock:
             if (
                 self._session is None
@@ -521,7 +521,12 @@ class GuideSession:
                 or self._user_speech_active
                 or self._ptt_active
             ):
-                return
+                return False
+            logger.info(
+                "Location context injected into Gemini Live (epoch=%d): %s",
+                self.epoch,
+                context_text.splitlines()[0][:120],
+            )
             await self._session.send_client_content(
                 turns=types.Content(
                     role="user",
@@ -529,6 +534,7 @@ class GuideSession:
                 ),
                 turn_complete=False,
             )
+            return True
 
     async def narrate_poi(
         self,

@@ -283,6 +283,8 @@ class WalkSession:
         self._last_fix: PositionFix | None = None
         self._cached_pois: list[POI] = []
         self._query_counter: int = 0
+        self._pending_location_context: str | None = None
+        self._last_context_segment: int | None = None
         self._save_tasks: set[asyncio.Task[None]] = set()
 
     async def close(self) -> None:
@@ -603,6 +605,8 @@ class WalkSession:
         self._last_queried_fix = None
         self._last_fix = None
         self._cached_pois = []
+        self._pending_location_context = None
+        self._last_context_segment = None
 
         self.sim_state = self.simulator.reset(route=new_route)
 
@@ -805,6 +809,7 @@ class WalkSession:
 
                 # Fallback transition from NAVIGATION -> STORYTELLING ONLY after real nav audio played
                 elif isinstance(event, TurnCompleteEvent):
+                    await self._flush_pending_location_context()
                     if (
                         self.checkpoint.mode == AudioMode.NAVIGATION
                         and self._active_nav_epoch == event.epoch
@@ -915,13 +920,31 @@ class WalkSession:
             if self.checkpoint.preference.summary
             else "Active listener preference: None (open to all Chinatown stories)"
         )
+        nearest = next((c for c in candidates if c.in_wedge), candidates[0] if candidates else None)
+        nearest_line = (
+            f"Nearest landmark right now: {nearest.name} ({int(round(nearest.distance_m))}m {_bearing_direction_phrase(nearest.rel_bearing_deg)})."
+            if nearest is not None
+            else "Nearest landmark right now: None in immediate range."
+        )
         lines = [
-            f"Current location: {street_label} (step {fix.step}/{fix.total_steps}, heading {int(round(fix.heading_deg))} deg).",
+            f"LATEST LIVE GPS POSITION (supersedes all earlier streets/steps — always answer 'where am I / what is nearest' from this exact position): {street_label} (step {fix.step}/{fix.total_steps}, heading {int(round(fix.heading_deg))} deg).",
+            nearest_line,
             pref_line,
             "Nearby Places from Google Places API:",
             *(nearby_lines if nearby_lines else ["- No POIs currently within range."]),
         ]
         return "\n".join(lines)
+
+    async def _flush_pending_location_context(self) -> None:
+        """Deliver buffered latest GPS/Places snapshot to Gemini Live as soon as server is idle."""
+        if (
+            self._pending_location_context
+            and self._connected
+            and isinstance(self.guide, GuideSession)
+        ):
+            sent = await self.guide.update_location_context(self._pending_location_context)
+            if sent:
+                self._pending_location_context = None
 
     async def on_position_fix(
         self,
@@ -1004,16 +1027,13 @@ class WalkSession:
                 )
             )
 
-        # Silently refresh Gemini Live's spatial & Places micro-context when Places updates
-        # so follow-up Q&A questions are grounded in exact nearby landmarks
-        if (
-            queried_places
-            and self._connected
-            and isinstance(self.guide, GuideSession)
-            and not self.guide.is_speaking_or_busy()
-        ):
-            micro_context = self._build_places_micro_context(fix, candidates)
-            await self.guide.update_location_context(micro_context)
+        # Buffer latest spatial & Places snapshot on Places updates, segment changes, or finish,
+        # and flush immediately whenever Gemini server is idle (auto-flushes on TurnCompleteEvent).
+        segment_changed = self._last_context_segment != fix.segment
+        if queried_places or segment_changed or fix.step == fix.total_steps:
+            self._last_context_segment = fix.segment
+            self._pending_location_context = self._build_places_micro_context(fix, candidates)
+            await self._flush_pending_location_context()
 
         # Narrate top selected unmentioned POI when in STORYTELLING mode and guide is free
         if (
