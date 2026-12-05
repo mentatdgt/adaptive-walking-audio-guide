@@ -154,6 +154,9 @@ class GuideSession:
         self._running: bool = False
         self._ptt_active: bool = False
         self._user_speech_active: bool = False
+        self._last_barge_in_at: float = 0.0
+        self._discard_deadline: float = 0.0
+        self._qa_watchdog_task: asyncio.Task[None] | None = None
 
         # Per-utterance streaming accumulators
         self._seq: int = 0
@@ -233,6 +236,7 @@ class GuideSession:
         self.discard_superseded_turn = False
         self._ptt_active = False
         self._user_speech_active = False
+        self._cancel_qa_watchdog()
 
         if self._recv_task is not None:
             self._recv_task.cancel()
@@ -282,6 +286,87 @@ class GuideSession:
     def _emit_nowait(self, event: ServerEvent) -> None:
         self._event_queue.put_nowait(event)
 
+    def _cancel_qa_watchdog(self) -> None:
+        if self._qa_watchdog_task is not None:
+            self._qa_watchdog_task.cancel()
+            self._qa_watchdog_task = None
+
+    def _schedule_qa_watchdog(
+        self,
+        expected_epoch: int,
+        expected_utt: str,
+        timeout_s: float = 5.0,
+    ) -> None:
+        """Ensure Q&A turns never deadlock silently if Gemini doesn't auto-reply."""
+        self._cancel_qa_watchdog()
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._qa_watchdog_task = loop.create_task(
+            self._qa_watchdog_coro(expected_epoch, expected_utt, timeout_s)
+        )
+
+    async def _qa_watchdog_coro(
+        self,
+        expected_epoch: int,
+        expected_utt: str,
+        timeout_s: float,
+    ) -> None:
+        try:
+            await asyncio.sleep(timeout_s)
+            if (
+                not self._running
+                or self.epoch != expected_epoch
+                or self.utterance_id != expected_utt
+                or self._audio_bytes > 0
+                or self.turn_open
+            ):
+                return
+
+            # Clear any stuck discard gate first
+            self.discard_superseded_turn = False
+            self._discard_deadline = 0.0
+
+            transcript = self._user_transcript.strip()
+            if transcript and self._session is not None:
+                logger.info(
+                    "QA watchdog nudging Gemini Live with captured transcript (epoch=%d utt=%s)",
+                    expected_epoch,
+                    expected_utt,
+                )
+                self._user_speech_active = False
+                self.awaiting_turn_start = True
+                await self._session.send_client_content(
+                    turns=types.Content(
+                        role="user",
+                        parts=[types.Part(text=transcript)],
+                    ),
+                    turn_complete=True,
+                )
+                # Give the fallback prompt 8s to produce audio; if still nothing, release flags
+                await asyncio.sleep(8.0)
+                if (
+                    self.epoch == expected_epoch
+                    and self.utterance_id == expected_utt
+                    and self._audio_bytes == 0
+                    and not self.turn_open
+                ):
+                    self._user_speech_active = False
+                    self.awaiting_turn_start = False
+            else:
+                logger.info(
+                    "QA watchdog releasing idle barge-in state (no transcript/audio after %.1fs, epoch=%d)",
+                    timeout_s,
+                    expected_epoch,
+                )
+                self._user_speech_active = False
+                self.awaiting_turn_start = False
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            logger.debug("QA watchdog error ignored", exc_info=True)
+
     def _trigger_voice_barge_in(
         self,
         *,
@@ -292,6 +377,7 @@ class GuideSession:
         """Immediately bump epoch and flush local playback when natural user speech barges in."""
         self.epoch += 1
         self.utterance_id = _mint_utterance_id("voice")
+        self._last_barge_in_at = time.monotonic()
         logger.info(
             "Hands-free voice barge-in triggered (source=%s, epoch=%d, utt=%s, turn_open=%s)",
             source,
@@ -303,11 +389,15 @@ class GuideSession:
 
         if server_already_interrupted:
             self.discard_superseded_turn = False
+            self._discard_deadline = 0.0
             self.turn_open = False
         elif self.turn_open:
             self.discard_superseded_turn = True
+            # Bounded discard window so a missed server boundary can never swallow the new Q&A turn
+            self._discard_deadline = time.monotonic() + 1.8
         else:
             self.discard_superseded_turn = False
+            self._discard_deadline = 0.0
 
         self.playback_ends_at = time.monotonic()
         self._user_speech_active = True
@@ -323,18 +413,44 @@ class GuideSession:
                 name="Voice Q&A",
             )
         )
+        self._schedule_qa_watchdog(self.epoch, self.utterance_id, timeout_s=8.0)
         return self.epoch, self.utterance_id
 
     async def voice_barge_in(self, source: str = "client_speech_onset") -> tuple[int, str]:
         """Async entry point for client-detected hands-free speech onset during active playback."""
         async with self._turn_lock:
-            if self._user_speech_active:
+            # Only deduplicate rapid double-triggers within 350ms when already waiting on an empty QA turn.
+            # Never block repeated barge-ins (epoch 1 -> 2 -> 3+) when audio has played or turn is open.
+            if (
+                self._user_speech_active
+                and not self.turn_open
+                and self._audio_bytes == 0
+                and (time.monotonic() - self._last_barge_in_at) < 0.35
+            ):
                 return self.epoch, self.utterance_id
             return self._trigger_voice_barge_in(
                 reason="voice_barge_in",
                 server_already_interrupted=False,
                 source=source,
             )
+
+    async def voice_end(self) -> None:
+        """Flush Hybrid VAD (`audio_stream_end=True`) when browser detects end of hands-free speech."""
+        async with self._turn_lock:
+            self._user_speech_active = False
+            # Any model audio arriving after user finishes speaking belongs to the NEW QA turn
+            self.discard_superseded_turn = False
+            self._discard_deadline = 0.0
+            self.turn_open = False
+            self.awaiting_turn_start = True
+            if self._session is not None:
+                logger.info(
+                    "Hands-free voice_end -> flushing audio_stream_end (epoch=%d utt=%s)",
+                    self.epoch,
+                    self.utterance_id,
+                )
+                await self._session.send_realtime_input(audio_stream_end=True)
+            self._schedule_qa_watchdog(self.epoch, self.utterance_id, timeout_s=4.5)
 
     async def reset_epoch(self, reason: str = "reset") -> int:
         """Bump epoch and clear browser audio without sending a new prompt."""
@@ -344,8 +460,11 @@ class GuideSession:
             self._emit_nowait(AudioClearEvent(epoch=self.epoch, reason=reason))
             if self.turn_open:
                 self.discard_superseded_turn = True
+                self._discard_deadline = time.monotonic() + 1.8
             else:
                 self.discard_superseded_turn = False
+                self._discard_deadline = 0.0
+            self._cancel_qa_watchdog()
             self.awaiting_turn_start = False
             self.playback_ends_at = time.monotonic()
             self._ptt_active = False
@@ -461,8 +580,11 @@ class GuideSession:
 
             if self.turn_open:
                 self.discard_superseded_turn = True
+                self._discard_deadline = time.monotonic() + 1.8
             else:
                 self.discard_superseded_turn = False
+                self._discard_deadline = 0.0
+            self._cancel_qa_watchdog()
 
             self.playback_ends_at = time.monotonic()
             self._user_speech_active = False
@@ -505,8 +627,11 @@ class GuideSession:
 
             if self.turn_open:
                 self.discard_superseded_turn = True
+                self._discard_deadline = time.monotonic() + 1.8
             else:
                 self.discard_superseded_turn = False
+                self._discard_deadline = 0.0
+            self._cancel_qa_watchdog()
 
             self.playback_ends_at = time.monotonic()
             self._ptt_active = True
@@ -533,6 +658,9 @@ class GuideSession:
             if not self._ptt_active:
                 return
             self._ptt_active = False
+            self._user_speech_active = False
+            self.discard_superseded_turn = False
+            self._discard_deadline = 0.0
             self.awaiting_turn_start = True
 
             self._emit_nowait(
@@ -549,6 +677,7 @@ class GuideSession:
                 await self._session.send_realtime_input(
                     audio_stream_end=True,
                 )
+            self._schedule_qa_watchdog(self.epoch, self.utterance_id, timeout_s=4.5)
 
     async def events(self) -> AsyncIterator[ServerEvent]:
         """Async generator yielding wire-ready ServerEvents for the WebSocket sender."""
@@ -571,6 +700,14 @@ class GuideSession:
                 )
             )
 
+    def _is_awaiting_qa_reply(self) -> bool:
+        """True when we already opened an empty voice/PTT QA utterance and haven't emitted audio yet."""
+        return (
+            self.utterance_id.startswith(("voice_", "ptt_"))
+            and not self.turn_open
+            and self._audio_bytes == 0
+        )
+
     def _handle_voice_activity(self, voice_activity: Any) -> None:
         """Handle server-side VoiceActivity / VadSignal messages for immediate hands-free barge-in."""
         if voice_activity is None:
@@ -581,8 +718,20 @@ class GuideSession:
             or ""
         ).upper()
         if ("START" in va_type or va_type.endswith("SOS")) and not self._user_speech_active:
+            if self._is_awaiting_qa_reply():
+                # Client speech-onset already bumped epoch for this exact utterance
+                self._user_speech_active = True
+                return
             if self.turn_open or self.awaiting_turn_start or time.monotonic() < self.playback_ends_at:
                 self._trigger_voice_barge_in(reason="voice_barge_in", source=f"server_vad:{va_type}")
+        elif "END" in va_type or va_type.endswith("EOS"):
+            # Listener finished speaking: release speech flag and clear any old-turn discard gate
+            # so the upcoming QA response audio is guaranteed to pass through.
+            self._user_speech_active = False
+            if self.discard_superseded_turn:
+                self.discard_superseded_turn = False
+                self._discard_deadline = 0.0
+                self.turn_open = False
 
     def _handle_server_content(self, content: Any) -> None:
         """Process a single LiveServerContent message with hands-free barge-in & epoch gating."""
@@ -597,7 +746,10 @@ class GuideSession:
             raw_text = getattr(input_tx, "text", None) or ""
             is_finished = bool(getattr(input_tx, "finished", False))
             if raw_text and not self._user_speech_active:
-                if self.turn_open or self.awaiting_turn_start or time.monotonic() < self.playback_ends_at:
+                if self._is_awaiting_qa_reply():
+                    # Belongs to the active voice/PTT turn we already bumped epoch for
+                    pass
+                elif self.turn_open or self.awaiting_turn_start or time.monotonic() < self.playback_ends_at:
                     self._trigger_voice_barge_in(reason="voice_barge_in", source="input_transcription")
                 elif not self._ptt_active:
                     self._user_speech_active = True
@@ -617,9 +769,15 @@ class GuideSession:
 
             if raw_text:
                 self._user_transcript = _merge_transcript(self._user_transcript, raw_text)
+                # Once Gemini transcribes the listener's new speech, the old superseded turn is over
+                if self.discard_superseded_turn and not getattr(content, "model_turn", None):
+                    self.discard_superseded_turn = False
+                    self._discard_deadline = 0.0
+                    self.turn_open = False
             if self._user_transcript.strip() and (raw_text or is_finished):
                 if is_finished:
                     self._user_transcript_finalized = True
+                    self._user_speech_active = False
                 self._emit_nowait(
                     TranscriptEvent(
                         epoch=self.epoch,
@@ -630,13 +788,20 @@ class GuideSession:
                     )
                 )
 
-        # 2. Superseded model turn gate: drop all late audio/output_transcription
-        #    from the old turn until its interrupted or turn_complete boundary arrives.
+        # 2. Superseded model turn gate: drop late audio/output_transcription
+        #    from the old turn until its interrupted or turn_complete boundary arrives
+        #    (or the bounded discard deadline expires so a new QA turn is never swallowed).
         if self.discard_superseded_turn:
-            if getattr(content, "interrupted", False) or getattr(content, "turn_complete", False):
+            if self._discard_deadline > 0.0 and time.monotonic() >= self._discard_deadline:
                 self.discard_superseded_turn = False
+                self._discard_deadline = 0.0
                 self.turn_open = False
-            return
+            else:
+                if getattr(content, "interrupted", False) or getattr(content, "turn_complete", False):
+                    self.discard_superseded_turn = False
+                    self._discard_deadline = 0.0
+                    self.turn_open = False
+                return
 
         # Log grounding metadata when Google Search grounding contributes to Q&A
         grounding_meta = getattr(content, "grounding_metadata", None)
@@ -659,6 +824,7 @@ class GuideSession:
                         continue
 
                     self._finalize_user_transcript_if_needed()
+                    self._cancel_qa_watchdog()
                     self._user_speech_active = False
                     self.turn_open = True
                     self.awaiting_turn_start = False

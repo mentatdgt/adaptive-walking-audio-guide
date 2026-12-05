@@ -677,3 +677,102 @@ def test_client_voice_barge_in_control_and_vad_signal_interrupt_playback() -> No
             await session.close()
 
     asyncio.run(_run())
+
+
+def test_repeated_hands_free_barge_in_produces_audible_qa_across_epochs_1_2_3() -> None:
+    """Verify epoch=1 -> 2 -> 3 repeated barge-in clears playback, flushes voice_end, and emits QA PCM."""
+
+    async def _run() -> None:
+        emitted: list[ServerEvent] = []
+
+        async def capture(ev: ServerEvent) -> None:
+            emitted.append(ev)
+
+        guide = GuideSession(api_key="test-key")
+        fake_live = FakeLiveSession()
+
+        async def fake_connect() -> str:
+            guide._session = fake_live
+            guide.active_model = "gemini-4-live"
+            guide._running = True
+            return guide.active_model
+
+        guide.connect = fake_connect  # type: ignore[method-assign]
+
+        session = WalkSession(
+            send_event=capture,
+            guide=guide,
+            places_client=PlacesClient(api_key=""),
+            state_store=FirestoreStore(use_firestore=False),
+            auto_start_sim=False,
+        )
+        try:
+            await session.handle_message(StartMessage(route="chinatown"))
+
+            # Epoch 1: intro audio playing
+            guide._handle_server_content(
+                _make_server_content(pcm_bytes=b"\x01\x02" * 4800, output_text="Welcome to Chinatown...")
+            )
+            await asyncio.sleep(0.02)
+            assert guide.epoch == 1
+            assert guide.turn_open is True
+
+            # Barge-in #1 (epoch 1 -> 2) mid-intro
+            await session.handle_message(ControlMessage(action="voice_barge_in"))
+            await asyncio.sleep(0.02)
+            assert guide.epoch == 2
+            utt_e2 = guide.utterance_id
+
+            # Browser detects end of user question -> sends voice_end -> flushes audio_stream_end=True
+            await session.handle_message(ControlMessage(action="voice_end"))
+            assert any(req.get("audio_stream_end") is True for req in fake_live.realtime_inputs)
+            assert guide.discard_superseded_turn is False
+
+            # Gemini Live streams audible QA reply in epoch=2
+            guide._handle_server_content(
+                _make_server_content(
+                    pcm_bytes=b"\x03\x04" * 9600,
+                    output_text="Maxwell Food Centre is famous for Tian Tian Hainanese Chicken Rice.",
+                )
+            )
+            await asyncio.sleep(0.02)
+            e2_audio = [e for e in emitted if isinstance(e, AudioEvent) and e.epoch == 2 and e.utterance_id == utt_e2]
+            assert len(e2_audio) == 1
+
+            # Barge-in #2 (epoch 2 -> 3) mid-QA reply!
+            await session.handle_message(ControlMessage(action="voice_barge_in"))
+            await asyncio.sleep(0.02)
+            assert guide.epoch == 3
+            utt_e3 = guide.utterance_id
+            assert utt_e3 != utt_e2
+            assert any(
+                getattr(e, "type", None) == "audio_clear" and e.epoch == 3 and e.reason == "voice_barge_in"
+                for e in emitted
+            )
+
+            # Old epoch=2 trailing PCM MUST be dropped while discard_superseded_turn is True
+            guide._handle_server_content(_make_server_content(pcm_bytes=b"\x99\x99" * 480))
+            await asyncio.sleep(0.02)
+            assert not any(isinstance(e, AudioEvent) and e.epoch == 3 for e in emitted)
+
+            # User finishes question #2 -> voice_end clears discard gate & flushes audio_stream_end
+            await session.handle_message(ControlMessage(action="voice_end"))
+            assert guide.discard_superseded_turn is False
+
+            # Gemini Live streams audible QA reply in epoch=3!
+            guide._handle_server_content(
+                _make_server_content(
+                    pcm_bytes=b"\x07\x08" * 9600,
+                    output_text="Sri Mariamman Temple is Singapore's oldest Hindu temple.",
+                    turn_complete=True,
+                )
+            )
+            await asyncio.sleep(0.02)
+            e3_audio = [e for e in emitted if isinstance(e, AudioEvent) and e.epoch == 3 and e.utterance_id == utt_e3]
+            assert len(e3_audio) == 1
+            assert guide.turn_open is False
+            assert guide._user_speech_active is False
+        finally:
+            await session.close()
+
+    asyncio.run(_run())

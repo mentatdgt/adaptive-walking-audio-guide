@@ -533,6 +533,12 @@ class WalkSession:
                 )
                 await self._maybe_save_checkpoint()
 
+        elif msg.action == "voice_end":
+            if not self._connected:
+                return
+            if isinstance(self.guide, GuideSession):
+                await self.guide.voice_end()
+
         elif msg.action == "reset":
             await self._reset_run(reason="reset", new_route=None)
 

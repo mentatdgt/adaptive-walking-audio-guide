@@ -104,10 +104,14 @@
   let isPttDown = false;
   let micSampleQueue = [];
   const MIC_CHUNK_SAMPLES = 640; // 40 ms at 16 kHz for responsive hands-free VAD
-  const BARGE_IN_RMS_THRESHOLD = 0.032;
+  const BARGE_IN_RMS_MIN = 0.030;
   const BARGE_IN_HOLD_MS = 140;
-  const BARGE_IN_COOLDOWN_MS = 700;
+  const SPEECH_END_SILENCE_MS = 650;
+  const BARGE_IN_COOLDOWN_MS = 600;
+  let noiseFloorRms = 0.008;
   let speechOnsetAccumMs = 0;
+  let speechSilenceAccumMs = 0;
+  let handsFreeUserSpeaking = false;
   let lastBargeInAt = 0;
   let bargeInBlockedEpoch = -1;
   let micFirstChunkLogged = false;
@@ -797,6 +801,8 @@
     if (nowMs - lastBargeInAt < BARGE_IN_COOLDOWN_MS) return;
     lastBargeInAt = nowMs;
     speechOnsetAccumMs = 0;
+    speechSilenceAccumMs = 0;
+    handsFreeUserSpeaking = true;
     bargeInBlockedEpoch = currentEpoch;
 
     const clearMs = stopLocalAudioPlayback(null);
@@ -806,9 +812,20 @@
     userCaptionText.textContent = "Listening...";
 
     logEvent(
-      `hands-free speech onset (rms=${rms.toFixed(3)}) -> local clear=${clearRounded}ms, blocking epoch<=${bargeInBlockedEpoch}, sending voice_barge_in`
+      `hands-free speech onset (rms=${rms.toFixed(3)}, floor=${noiseFloorRms.toFixed(3)}) -> local clear=${clearRounded}ms, blocking epoch<=${bargeInBlockedEpoch}, sending voice_barge_in`
     );
     sendJson({ type: "control", action: "voice_barge_in" });
+  }
+
+  function triggerLocalHandsFreeSpeechEnd() {
+    if (!handsFreeUserSpeaking) return;
+    handsFreeUserSpeaking = false;
+    speechOnsetAccumMs = 0;
+    speechSilenceAccumMs = 0;
+    flushMicQueue(true);
+    setCompanionActivity("SEARCHING", "Checking live context & grounding");
+    logEvent(`hands-free speech end -> flushing audio_stream_end (epoch=${currentEpoch})`);
+    sendJson({ type: "control", action: "voice_end" });
   }
 
   function handleAudioClear(msg) {
@@ -917,9 +934,15 @@
 
     if (!startedUtterances.has(msg.utterance_id)) {
       startedUtterances.add(msg.utterance_id);
+      handsFreeUserSpeaking = false;
+      speechOnsetAccumMs = 0;
+      speechSilenceAccumMs = 0;
       if (currentMode !== "NAVIGATION") {
         setCompanionActivity("SPEAKING", activeNarrationName || "Guide response");
       }
+      logEvent(
+        `first audio chunk playing epoch=${msg.epoch} utt=${msg.utterance_id} kind=${activeNarrationKind || "audio"}`
+      );
       sendJson({
         type: "playback",
         epoch: msg.epoch,
@@ -1006,28 +1029,55 @@
     if (!handsFreeEnabled && !isPttDown) return;
 
     const resampled = resampleTo16k(float32Chunk, sourceRate);
+    const rms = computeRms(resampled);
+    const frameMs = (resampled.length / IN_SAMPLE_RATE) * 1000;
 
-    // Local hands-free speech-onset barge-in while guide audio is actively playing
-    if (handsFreeEnabled && !isPttDown && activeSources.size > 0) {
-      const rms = computeRms(resampled);
-      const frameMs = (resampled.length / IN_SAMPLE_RATE) * 1000;
-      if (rms >= BARGE_IN_RMS_THRESHOLD) {
-        speechOnsetAccumMs += frameMs;
-        if (speechOnsetAccumMs >= BARGE_IN_HOLD_MS) {
-          triggerLocalHandsFreeBargeIn(rms);
-        }
-      } else {
-        speechOnsetAccumMs = Math.max(0, speechOnsetAccumMs - frameMs * 0.5);
-      }
-    } else {
-      speechOnsetAccumMs = 0;
-    }
-
+    // Push PCM first so speech onset audio is always queued before voice_end flush
     for (let i = 0; i < resampled.length; i++) {
       micSampleQueue.push(resampled[i]);
     }
     if (micSampleQueue.length >= MIC_CHUNK_SAMPLES) {
       flushMicQueue(false);
+    }
+
+    // Hands-free adaptive speech onset + end-of-speech Hybrid VAD detector
+    if (handsFreeEnabled && !isPttDown) {
+      const startThreshold = Math.max(BARGE_IN_RMS_MIN, noiseFloorRms * 2.5);
+      const endThreshold = Math.max(0.016, noiseFloorRms * 1.6);
+
+      if (!handsFreeUserSpeaking) {
+        if (rms >= startThreshold) {
+          speechOnsetAccumMs += frameMs;
+          if (speechOnsetAccumMs >= BARGE_IN_HOLD_MS) {
+            if (activeSources.size > 0) {
+              triggerLocalHandsFreeBargeIn(rms);
+            } else {
+              // Speaking during a quiet interval between POIs
+              handsFreeUserSpeaking = true;
+              speechOnsetAccumMs = 0;
+              speechSilenceAccumMs = 0;
+              setCompanionActivity("LISTENING", "Hearing your question...");
+              logEvent(`hands-free speech onset while idle (rms=${rms.toFixed(3)})`);
+            }
+          }
+        } else {
+          speechOnsetAccumMs = Math.max(0, speechOnsetAccumMs - frameMs * 0.5);
+          // Slowly adapt ambient noise floor when not speaking
+          noiseFloorRms = noiseFloorRms * 0.96 + Math.min(rms, 0.025) * 0.04;
+        }
+      } else {
+        if (rms < endThreshold) {
+          speechSilenceAccumMs += frameMs;
+          if (speechSilenceAccumMs >= SPEECH_END_SILENCE_MS) {
+            triggerLocalHandsFreeSpeechEnd();
+          }
+        } else {
+          speechSilenceAccumMs = 0;
+        }
+      }
+    } else {
+      speechOnsetAccumMs = 0;
+      speechSilenceAccumMs = 0;
     }
   }
 
@@ -1332,6 +1382,10 @@
     latestFix = null;
     latestCandidates = [];
     sessionStarted = false;
+    handsFreeUserSpeaking = false;
+    speechOnsetAccumMs = 0;
+    speechSilenceAccumMs = 0;
+    bargeInBlockedEpoch = -1;
     metricClearMs.textContent = "-- ms";
     metricNavFirstMs.textContent = "-- ms";
     gpsReadout.textContent = "Heading --° · -- m/s";

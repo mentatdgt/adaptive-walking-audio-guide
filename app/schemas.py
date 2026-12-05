@@ -290,7 +290,7 @@ class StartMessage(BaseModel):
 
 class ControlMessage(BaseModel):
     type: Literal["control"] = "control"
-    action: Literal["play", "pause", "reset", "force_nav", "voice_barge_in"]
+    action: Literal["play", "pause", "reset", "force_nav", "voice_barge_in", "voice_end"]
 
 
 class SetRouteMessage(BaseModel):
