@@ -353,9 +353,9 @@
     gRoutePreviewLine = new google.maps.Polyline({
       path: routePolylineCoords.map(([lat, lng]) => ({ lat, lng })),
       geodesic: true,
-      strokeColor: "#60a5fa",
-      strokeOpacity: 0.45,
-      strokeWeight: 4,
+      strokeColor: "#f472b6",
+      strokeOpacity: 0.9,
+      strokeWeight: 5,
       map: gMap,
     });
 
@@ -627,8 +627,8 @@
 
     // Route preview polyline
     if (routePolylineCoords.length > 1) {
-      ctx.strokeStyle = "rgba(96, 165, 250, 0.45)";
-      ctx.lineWidth = 3;
+      ctx.strokeStyle = "rgba(244, 114, 182, 0.85)";
+      ctx.lineWidth = 4;
       ctx.setLineDash([6, 5]);
       ctx.beginPath();
       routePolylineCoords.forEach(([lat, lon], idx) => {
