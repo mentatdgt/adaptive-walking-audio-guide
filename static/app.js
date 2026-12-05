@@ -34,6 +34,7 @@
   const stepPill = document.getElementById("stepPill");
   const connPill = document.getElementById("connPill");
   const modelPill = document.getElementById("modelPill");
+  const versionPill = document.getElementById("versionPill");
   const micStatus = document.getElementById("micStatus");
   const gpsReadout = document.getElementById("gpsReadout");
   const simStateLabel = document.getElementById("simStateLabel");
@@ -429,6 +430,10 @@
       }
       if (data.model_default) {
         modelPill.textContent = `model: ${data.model_default}`;
+      }
+      if (data.build_label) {
+        if (versionPill) versionPill.textContent = data.build_label;
+        logEvent(`Build: ${data.build_label}`);
       }
 
       renderFallbackMap();

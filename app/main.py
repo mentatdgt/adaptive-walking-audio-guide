@@ -39,11 +39,24 @@ logger = logging.getLogger(__name__)
 BASE_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = BASE_DIR / "static"
 
+APP_VERSION = "v0.2.5"
+APP_UPDATED_AT = "2026-12-05 14:25 SGT"
+
+
+def _get_build_label() -> str:
+    rev = os.getenv("K_REVISION", "").strip()
+    if rev:
+        parts = rev.split("-")
+        short_rev = "-".join(parts[-2:]) if len(parts) >= 2 else rev
+        return f"{APP_VERSION} · {APP_UPDATED_AT} ({short_rev})"
+    return f"{APP_VERSION} · {APP_UPDATED_AT}"
+
+
 _ROUTE_PREVIEW_POLYLINE = ChinatownSimulator().get_route_polyline()
 
 app = FastAPI(
     title="Adaptive Walking Audio Guide",
-    version="0.2.0",
+    version=APP_VERSION.lstrip("v"),
 )
 
 if STATIC_DIR.exists():
@@ -69,6 +82,7 @@ async def api_config() -> dict[str, Any]:
     return {
         "maps_js_api_key": os.getenv("GOOGLE_MAPS_JS_API_KEY", ""),
         "model_default": os.getenv("GEMINI_LIVE_MODEL", PRIMARY_LIVE_MODEL),
+        "build_label": _get_build_label(),
         "config": get_public_config_dict(),
         "route_polyline": _ROUTE_PREVIEW_POLYLINE,
     }
