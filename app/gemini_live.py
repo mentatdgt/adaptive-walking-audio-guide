@@ -91,7 +91,7 @@ def build_live_connect_config(
     Intentionally omits thinking_level, enable_affective_dialog, and proactivity.
     """
     tools = [types.Tool(google_search=types.GoogleSearch())] if enable_google_search else None
-    voice_name = os.getenv("GEMINI_LIVE_VOICE", "Vindemiatrix").strip() or "Vindemiatrix"
+    voice_name = os.getenv("GEMINI_LIVE_VOICE", "Aoede").strip() or "Aoede"
     return types.LiveConnectConfig(
         response_modalities=[types.Modality.AUDIO],
         speech_config=types.SpeechConfig(

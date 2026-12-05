@@ -7,7 +7,7 @@ A hands-free, direction-aware urban audio companion for walking through Chinatow
 
 ## Why This Showcases Gemini 4 Live Audio
 
-- **Continuous Bidirectional PCM Streaming:** Streams native 48 kHz AEC-cleaned microphone audio (resampled continuously to 16 kHz mono Int16 LE PCM) in and plays 24 kHz mono Int16 LE PCM audio out via Web Audio API (`gemini-4-live` primary, automatic fallback to `gemini-3.8-live`), using the calm `Vindemiatrix` studio voice.
+- **Continuous Bidirectional PCM Streaming:** Streams native 48 kHz AEC-cleaned microphone audio (resampled continuously to 16 kHz mono Int16 LE PCM) in and plays 24 kHz mono Int16 LE PCM audio out via Web Audio API (`gemini-4-live` primary, automatic fallback to `gemini-3.8-live`), using the `Aoede` studio voice.
 - **Natural Hands-Free Barge-In:** Confirmed 20 ms local speech onset stops local speaker playback in `~0.1 ms` (eliminating acoustic bleed), while Gemini Live's native Server VAD (`START_OF_ACTIVITY_INTERRUPTS`) remains the single authority for server-side `audio_clear`, monotonic epoch gating, and `discard_superseded_turn`, with Push-to-Talk (`audio_stream_end=True`) as an optional fallback.
 - **Google Search Grounded, Walker-Relative Q&A:** Combines `google_search` grounding with buffered `[CONTEXT UPDATE]` live street, heading, and nearby-Places snapshots so spoken questions get concise, zero-fluff answers in meters with body-relative directions (*"keep walking straight for 40 meters"*, *"turn left"*, *"ahead on your right"*).
 - **Voice-Steered Preferences:** Spoken cues (e.g., *"Skip the temples today — focus on street food and cafes"*) are extracted from finalized user transcripts, applied immediately to `VectorEngine` candidate ranking, and persisted asynchronously to Cloud Firestore.
@@ -30,7 +30,7 @@ flowchart LR
         Store["Async Cloud Firestore Checkpointing"]
     end
 
-    Gemini["Gemini 4 Live Audio (Vindemiatrix) + google_search Grounding"]
+    Gemini["Gemini 4 Live Audio (Aoede) + google_search Grounding"]
 
     Audio <-->|"PCM / audio_clear / Transcripts"| WS
     MapUI <-->|"Position / Wedge / POI Telemetry"| WS
@@ -107,7 +107,7 @@ gcloud run deploy adaptive-walking-audio-guide \
 | `GOOGLE_PLACES_API_KEY` | Recommended | `""` | Server-side Google Places API (New) key; falls back to Chinatown POIs if unset |
 | `GOOGLE_MAPS_JS_API_KEY` | Optional | `""` | Browser Maps JS key exposed via `/api/config`; falls back to Canvas radar if unset |
 | `GEMINI_LIVE_MODEL` | Optional | `gemini-4-live` | Primary Gemini Live model (`gemini-3.8-live` automatic fallback) |
-| `GEMINI_LIVE_VOICE` | Optional | `Vindemiatrix` | Prebuilt Gemini Live studio voice name |
+| `GEMINI_LIVE_VOICE` | Optional | `Aoede` | Prebuilt Gemini Live studio voice name |
 | `GOOGLE_CLOUD_PROJECT` | Optional | — | GCP project for async Cloud Firestore checkpoints (in-memory fallback offline) |
 | `LOG_LEVEL` | Optional | `INFO` | Python logging verbosity |
 
