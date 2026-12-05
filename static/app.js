@@ -115,7 +115,7 @@
   const VAD_WINDOW_FRAMES = 8; // 8 * 20 ms = 160 ms sliding window
   const VAD_DUCK_HITS = 3;
   const VAD_ONSET_HITS = 5;
-  const SPEECH_END_SILENCE_MS = 700;
+  const SPEECH_END_SILENCE_MS = 1000;
   const BARGE_IN_COOLDOWN_MS = 500;
   const FIRST_AUDIO_GRACE_MS = 250;
   let noiseFloorRms = 0.005;
@@ -779,31 +779,31 @@
       clearTimeout(duckRestoreTimer);
       duckRestoreTimer = null;
     }
-    if (isDucked && restoreGain && playbackCtx && masterGain) {
+    if (restoreGain && playbackCtx && masterGain && (isDucked || masterGain.gain.value < 0.99)) {
       const now = playbackCtx.currentTime;
+      const cur = Math.max(masterGain.gain.value, 0.0001);
       masterGain.gain.cancelScheduledValues(now);
-      masterGain.gain.setValueAtTime(Math.max(masterGain.gain.value, 0.0001), now);
+      masterGain.gain.setValueAtTime(cur, now);
       masterGain.gain.linearRampToValueAtTime(1.0, now + 0.04);
     }
     isDucked = false;
   }
 
-  function applyPreOnsetDuck() {
+  function applyPreOnsetDuck(restoreMs = 600) {
     if (!playbackCtx || !masterGain || activeSources.size === 0) return;
     if (!isDucked) {
       isDucked = true;
       const now = playbackCtx.currentTime;
+      const cur = Math.max(masterGain.gain.value, 0.0001);
       masterGain.gain.cancelScheduledValues(now);
-      masterGain.gain.setValueAtTime(Math.max(masterGain.gain.value, 0.0001), now);
-      masterGain.gain.linearRampToValueAtTime(0.15, now + 0.02);
+      masterGain.gain.setValueAtTime(cur, now);
+      masterGain.gain.linearRampToValueAtTime(0.12, now + 0.02);
     }
     if (duckRestoreTimer) clearTimeout(duckRestoreTimer);
     duckRestoreTimer = setTimeout(() => {
       duckRestoreTimer = null;
-      if (!handsFreeUserSpeaking) {
-        clearDuckState(true);
-      }
-    }, 400);
+      clearDuckState(true);
+    }, restoreMs);
   }
 
   function clearBargeInBlockTimer() {
@@ -854,35 +854,19 @@
   }
 
   function triggerLocalHandsFreeBargeIn(rms) {
+    // Gemini Live's Server VAD is the single authority for epoch bumps & audio_clear.
+    // Locally duck guide playback for instant responsiveness without risking split-brain discards.
     const nowMs = performance.now();
     if (nowMs - lastBargeInAt < BARGE_IN_COOLDOWN_MS) return;
     lastBargeInAt = nowMs;
     vadHitWindow.length = 0;
     speechSilenceAccumMs = 0;
     handsFreeUserSpeaking = true;
-    bargeInBlockedEpoch = currentEpoch;
-
-    // 1.5s fail-safe reset if server ack never arrives
-    clearBargeInBlockTimer();
-    bargeInBlockTimer = setTimeout(() => {
-      bargeInBlockTimer = null;
-      if (bargeInBlockedEpoch !== -1) {
-        logEvent(`bargeInBlockedEpoch=${bargeInBlockedEpoch} 1.5s fail-safe reset`);
-        bargeInBlockedEpoch = -1;
-        clearDuckState(true);
-      }
-    }, 1500);
-
-    const clearMs = stopLocalAudioPlayback(null);
-    const clearRounded = Math.max(0, Math.round(clearMs * 10) / 10);
-    metricClearMs.textContent = `${clearRounded} ms`;
-    setCompanionActivity("LISTENING", "Hands-free voice detected");
-    userCaptionText.textContent = "Listening...";
-
+    applyPreOnsetDuck(900);
+    setCompanionActivity("LISTENING", "Listening (server VAD active)");
     logEvent(
-      `hands-free speech onset (rms=${rms.toFixed(3)}, floor=${noiseFloorRms.toFixed(3)}) -> local clear=${clearRounded}ms, blocking epoch<=${bargeInBlockedEpoch}, sending voice_barge_in`
+      `hands-free speech onset (rms=${rms.toFixed(3)}, floor=${noiseFloorRms.toFixed(3)}) -> local duck (awaiting server VAD clear)`
     );
-    sendJson({ type: "control", action: "voice_barge_in" });
   }
 
   function triggerLocalHandsFreeSpeechEnd() {
@@ -890,13 +874,19 @@
     handsFreeUserSpeaking = false;
     vadHitWindow.length = 0;
     speechSilenceAccumMs = 0;
+    clearDuckState(true);
     flushMicQueue(true);
-    setCompanionActivity("SEARCHING", "Checking live context & grounding");
+    if (activeSources.size === 0) {
+      setCompanionActivity("SEARCHING", "Checking live context & grounding");
+    } else if (currentMode !== "NAVIGATION") {
+      setCompanionActivity("SPEAKING", activeNarrationName || "Guide response");
+    }
     logEvent(`hands-free speech end -> awaiting grounded response (epoch=${currentEpoch})`);
     sendJson({ type: "control", action: "voice_end" });
   }
 
   function handleAudioClear(msg) {
+    if (msg.epoch < currentEpoch) return;
     const prevUtterance = lastUtteranceId;
     if (msg.epoch > currentEpoch) {
       currentEpoch = msg.epoch;
@@ -912,6 +902,12 @@
     metricClearMs.textContent = `${clearRounded} ms`;
 
     if (msg.reason === "voice_barge_in" || msg.reason === "ptt") {
+      if (msg.reason === "voice_barge_in") {
+        handsFreeUserSpeaking = true;
+        speechSilenceAccumMs = 0;
+        vadHitWindow.length = 0;
+        userCaptionText.textContent = "Listening...";
+      }
       setCompanionActivity("LISTENING", msg.reason === "ptt" ? "Push-to-Talk active" : "Voice detected");
     } else if (currentMode !== "NAVIGATION") {
       setCompanionActivity("COMPANION", "Audio cleared");
@@ -960,6 +956,9 @@
       return; // Strict epoch gate (also blocks old epoch during local barge-in flush)
     }
     if (!playbackCtx || !masterGain) return;
+    if (playbackCtx.state === "suspended") {
+      playbackCtx.resume().catch(() => {});
+    }
 
     if (msg.epoch > currentEpoch) {
       if (activeSources.size > 0) {
@@ -1035,6 +1034,9 @@
       try {
         source.disconnect();
       } catch (_) {}
+      if (activeSources.size === 0 && isDucked) {
+        clearDuckState(true);
+      }
       maybeReportDrained(msg.epoch, msg.utterance_id);
     };
 
@@ -1143,18 +1145,18 @@
       }
 
       if (hits >= VAD_ONSET_HITS) {
-        clearDuckState(false);
         vadHitWindow.length = 0;
         if (activeSources.size > 0) {
           triggerLocalHandsFreeBargeIn(rms);
         } else {
+          clearDuckState(false);
           handsFreeUserSpeaking = true;
           speechSilenceAccumMs = 0;
           setCompanionActivity("LISTENING", "Hearing your question...");
           logEvent(`hands-free speech onset while idle (rms=${rms.toFixed(3)}, floor=${noiseFloorRms.toFixed(3)})`);
         }
       } else if (hits >= VAD_DUCK_HITS && activeSources.size > 0) {
-        applyPreOnsetDuck();
+        applyPreOnsetDuck(450);
       }
     } else {
       if (rms < endThreshold) {
@@ -1478,7 +1480,7 @@
         }
         if (msg.role === "user") {
           userCaptionText.textContent = msg.text || "";
-          if (currentMode !== "NAVIGATION") {
+          if (currentMode !== "NAVIGATION" && activeSources.size === 0) {
             setCompanionActivity(
               msg.final ? "SEARCHING" : "LISTENING",
               msg.final ? "Researching answer..." : "Hearing your question..."

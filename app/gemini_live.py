@@ -90,9 +90,9 @@ def build_live_connect_config(
             automatic_activity_detection=types.AutomaticActivityDetection(
                 disabled=False,
                 start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_HIGH,
-                end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_HIGH,
-                prefix_padding_ms=100,
-                silence_duration_ms=600,
+                end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_LOW,
+                prefix_padding_ms=120,
+                silence_duration_ms=900,
             ),
             activity_handling=types.ActivityHandling.START_OF_ACTIVITY_INTERRUPTS,
         ),
@@ -408,11 +408,13 @@ class GuideSession:
 
         if server_already_interrupted:
             self.discard_superseded_turn = False
-            self.turn_open = False
         elif self.turn_open or self._model_turn_pending:
             self.discard_superseded_turn = True
         else:
             self.discard_superseded_turn = False
+        # Always mark the new QA turn as not-yet-open so duplicate server VAD/interrupt
+        # signals for this exact utterance deduplicate cleanly instead of double-bumping epoch.
+        self.turn_open = False
 
         self._model_turn_pending = False
         self.playback_ends_at = 0.0
@@ -454,9 +456,23 @@ class GuideSession:
             )
 
     async def voice_end(self) -> None:
-        """Mark end of client-detected speech without prematurely closing continuous VAD stream."""
+        """Mark end of client-detected speech; flush audio_stream_end only if Gemini already heard this QA turn."""
         async with self._turn_lock:
             self._user_speech_active = False
+            if (
+                self._qa_open
+                and not self.turn_open
+                and self._audio_bytes == 0
+                and not self.discard_superseded_turn
+                and self._user_transcript.strip()
+                and self._session is not None
+            ):
+                logger.info(
+                    "Hands-free voice_end -> flushing audio_stream_end (epoch=%d utt=%s)",
+                    self.epoch,
+                    self.utterance_id,
+                )
+                await self._session.send_realtime_input(audio_stream_end=True)
             if self._qa_open:
                 self._schedule_qa_watchdog(self.epoch, self.utterance_id)
 
@@ -796,7 +812,16 @@ class GuideSession:
 
         # 2. Superseded model turn gate: close ONLY on server `interrupted` or `turn_complete`.
         if self.discard_superseded_turn:
-            if getattr(content, "interrupted", False) or getattr(content, "turn_complete", False):
+            is_intr = bool(getattr(content, "interrupted", False))
+            is_tc = bool(getattr(content, "turn_complete", False))
+            if is_intr or is_tc:
+                logger.info(
+                    "Superseded turn closed (interrupted=%s, turn_complete=%s, epoch=%d, utt=%s)",
+                    is_intr,
+                    is_tc,
+                    self.epoch,
+                    self.utterance_id,
+                )
                 self.discard_superseded_turn = False
                 self.turn_open = False
             return

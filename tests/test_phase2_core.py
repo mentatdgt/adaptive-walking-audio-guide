@@ -726,8 +726,15 @@ def test_repeated_hands_free_barge_in_produces_audible_qa_across_epochs_1_2_3() 
             assert guide.epoch == 2
             utt_e2 = guide.utterance_id
             assert guide.discard_superseded_turn is True
+            assert guide.turn_open is False
 
-            # Client voice_end must NOT prematurely clear discard gate or send audio_stream_end
+            # Duplicate server VAD ACTIVITY_START for the same utterance MUST NOT double-bump epoch!
+            guide._handle_voice_activity(SimpleNamespace(voice_activity_type="ACTIVITY_START"))
+            await asyncio.sleep(0.02)
+            assert guide.epoch == 2
+            assert guide.utterance_id == utt_e2
+
+            # Client voice_end must NOT prematurely clear discard gate or send audio_stream_end while discarding
             await session.handle_message(ControlMessage(action="voice_end"))
             assert not any(req.get("audio_stream_end") is True for req in fake_live.realtime_inputs)
             assert guide.discard_superseded_turn is True
@@ -740,6 +747,19 @@ def test_repeated_hands_free_barge_in_produces_audible_qa_across_epochs_1_2_3() 
             # Server interrupts epoch=1 -> discard gate closes cleanly
             guide._handle_server_content(_make_server_content(interrupted=True))
             assert guide.discard_superseded_turn is False
+
+            # Once Gemini has transcribed user speech and old turn is closed, voice_end flushes audio_stream_end
+            guide._handle_server_content(
+                SimpleNamespace(
+                    model_turn=None,
+                    input_transcription=SimpleNamespace(text="Where is chicken rice?", finished=False),
+                    output_transcription=None,
+                    turn_complete=False,
+                    interrupted=False,
+                )
+            )
+            await session.handle_message(ControlMessage(action="voice_end"))
+            assert any(req.get("audio_stream_end") is True for req in fake_live.realtime_inputs)
 
             # Gemini Live streams audible QA reply in epoch=2
             guide._handle_server_content(
