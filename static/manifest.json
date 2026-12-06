@@ -1,0 +1,12 @@
+{
+  "name": "Adaptive Walking Audio Guide",
+  "short_name": "Walk Guide",
+  "description": "Hands-free live GPS walking audio guide powered by Gemini Live and Google Maps.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0b111d",
+  "theme_color": "#0b111d",
+  "icons": []
+}

@@ -37,6 +37,7 @@
   const versionPill = document.getElementById("versionPill");
   const micStatus = document.getElementById("micStatus");
   const gpsReadout = document.getElementById("gpsReadout");
+  const mapSubtitle = document.getElementById("mapSubtitle");
   const simStateLabel = document.getElementById("simStateLabel");
   const stepDetailLabel = document.getElementById("stepDetailLabel");
   const stepProgressBar = document.getElementById("stepProgressBar");
@@ -47,15 +48,43 @@
   const placesMeta = document.getElementById("placesMeta");
   const candidatesList = document.getElementById("candidatesList");
 
+  const btnSourceLiveGps = document.getElementById("btnSourceLiveGps");
+  const btnSourceSimulator = document.getElementById("btnSourceSimulator");
+  const btnPocketMode = document.getElementById("btnPocketMode");
   const btnPlay = document.getElementById("btnPlay");
+  const btnPlaySub = document.getElementById("btnPlaySub");
   const btnPause = document.getElementById("btnPause");
   const btnNav = document.getElementById("btnNav");
   const btnReset = document.getElementById("btnReset");
   const btnHandsFree = document.getElementById("btnHandsFree");
   const btnPtt = document.getElementById("btnPtt");
+  const btnPastSessions = document.getElementById("btnPastSessions");
   const btnCopyLog = document.getElementById("btnCopyLog");
   const btnCopyLogLabel = document.getElementById("btnCopyLogLabel");
   const btnClearLog = document.getElementById("btnClearLog");
+
+  // Pocket Mode DOM Elements
+  const pocketOverlay = document.getElementById("pocketOverlay");
+  const pocketStatusPill = document.getElementById("pocketStatusPill");
+  const pocketStatusLabel = document.getElementById("pocketStatusLabel");
+  const pocketWakeStatus = document.getElementById("pocketWakeStatus");
+  const pocketGpsLine = document.getElementById("pocketGpsLine");
+  const pocketCaptionSpeaker = document.getElementById("pocketCaptionSpeaker");
+  const pocketCaptionText = document.getElementById("pocketCaptionText");
+  const btnPocketPauseMute = document.getElementById("btnPocketPauseMute");
+  const pocketPauseMuteTitle = document.getElementById("pocketPauseMuteTitle");
+  const pocketPauseMuteSub = document.getElementById("pocketPauseMuteSub");
+  const btnExitPocketMode = document.getElementById("btnExitPocketMode");
+
+  // Past Sessions Modal DOM Elements
+  const sessionsModal = document.getElementById("sessionsModal");
+  const btnRefreshSessions = document.getElementById("btnRefreshSessions");
+  const btnCloseSessions = document.getElementById("btnCloseSessions");
+  const sessionsList = document.getElementById("sessionsList");
+  const sessionDetailTitle = document.getElementById("sessionDetailTitle");
+  const btnCopySessionLog = document.getElementById("btnCopySessionLog");
+  const btnCopySessionLogLabel = document.getElementById("btnCopySessionLogLabel");
+  const sessionLogContent = document.getElementById("sessionLogContent");
 
   const metricClearMs = document.getElementById("metricClearMs");
   const metricNavFirstMs = document.getElementById("metricNavFirstMs");
@@ -73,8 +102,41 @@
   let ws = null;
   let wsConnected = false;
   let sessionStarted = false;
+  let activeSessionId = null;
+  let selectedSource = "live_gps"; // "live_gps" | "simulator"
   let currentSimState = "idle";
   let totalSteps = 24;
+
+  // Live GPS & Compass Fusion State
+  let gpsWatchId = null;
+  let gpsHasInitialLock = false;
+  let gpsMapCenteredOnce = false;
+  let lastGpsSentAtMs = 0;
+  let lastGpsAnchor = null;
+  let lastKnownHeadingDeg = 0;
+  let lastCompassHeadingDeg = null;
+  let lastGpsAccuracyM = null;
+  let liveWalkDistanceM = 0;
+  let lastLiveFixLatLon = null;
+  let pendingInitialGpsFix = null;
+  let compassHandler = null;
+  let compassEventName = null;
+
+  // Pocket Mode & Screen Wake Lock State
+  let pocketModeActive = false;
+  let wakeLockSentinel = null;
+
+  // Client Telemetry Auto-Sync State
+  const pendingTelemetryBatch = [];
+  const TELEMETRY_FLUSH_INTERVAL_MS = 5000;
+  const TELEMETRY_BATCH_THRESHOLD = 20;
+  const MAX_TELEMETRY_QUEUE = 500;
+  let telemetryFlushTimer = null;
+
+  // Past Sessions Viewer State
+  let selectedPastSessionId = null;
+  let selectedPastSessionLogText = "";
+  let copySessionLogResetTimer = null;
 
   let playbackCtx = null;
   let masterGain = null;
@@ -171,7 +233,42 @@
   let gPoiMarkers = new Map();
   let gInfoWindow = null;
 
-  function logEvent(message) {
+  function flushTelemetryOverWs() {
+    if (!wsConnected || !ws || ws.readyState !== WebSocket.OPEN) return;
+    if (pendingTelemetryBatch.length === 0) return;
+    const entries = pendingTelemetryBatch.splice(0, pendingTelemetryBatch.length);
+    sendJson({ type: "telemetry", entries });
+  }
+
+  function startTelemetryFlushTimer() {
+    if (telemetryFlushTimer) return;
+    telemetryFlushTimer = setInterval(() => {
+      flushTelemetryOverWs();
+    }, TELEMETRY_FLUSH_INTERVAL_MS);
+  }
+
+  function stopTelemetryFlushTimer() {
+    if (telemetryFlushTimer) {
+      clearInterval(telemetryFlushTimer);
+      telemetryFlushTimer = null;
+    }
+  }
+
+  function flushTelemetryViaBeacon() {
+    if (!activeSessionId || pendingTelemetryBatch.length === 0) return;
+    const entries = pendingTelemetryBatch.splice(0, pendingTelemetryBatch.length);
+    const payload = JSON.stringify({ session_id: activeSessionId, entries });
+    if (navigator.sendBeacon) {
+      try {
+        navigator.sendBeacon(
+          "/api/telemetry",
+          new Blob([payload], { type: "application/json" })
+        );
+      } catch (_) {}
+    }
+  }
+
+  function logEvent(message, meta = null) {
     const now = new Date();
     const ts =
       now.toTimeString().slice(0, 8) + "." + String(now.getMilliseconds()).padStart(3, "0");
@@ -181,6 +278,23 @@
     }
     eventLog.textContent = logLines.join("\n") + "\n";
     eventLog.scrollTop = eventLog.scrollHeight;
+
+    const entry = {
+      ts_ms: now.getTime(),
+      source: "client",
+      event: (meta && meta.event) || "log",
+      epoch: currentEpoch,
+      utterance_id: lastUtteranceId || null,
+      message: String(message),
+      data: meta && meta.data && typeof meta.data === "object" ? meta.data : {},
+    };
+    pendingTelemetryBatch.push(entry);
+    if (pendingTelemetryBatch.length > MAX_TELEMETRY_QUEUE) {
+      pendingTelemetryBatch.splice(0, pendingTelemetryBatch.length - MAX_TELEMETRY_QUEUE);
+    }
+    if (wsConnected && pendingTelemetryBatch.length >= TELEMETRY_BATCH_THRESHOLD) {
+      flushTelemetryOverWs();
+    }
   }
 
   function setConnectionStatus(label, stateClass = "") {
@@ -196,18 +310,66 @@
     "mode-navigation",
   ];
 
+  function syncPocketCaption(speaker, text) {
+    if (!pocketCaptionText || !pocketCaptionSpeaker) return;
+    pocketCaptionSpeaker.textContent = speaker === "user" ? "YOU" : "GUIDE";
+    pocketCaptionSpeaker.classList.toggle("speaker-user", speaker === "user");
+    pocketCaptionText.textContent = text || "";
+  }
+
+  function syncPocketModeUI() {
+    if (pocketStatusPill && pocketStatusLabel) {
+      pocketStatusPill.classList.remove(
+        "status-companion",
+        "status-listening",
+        "status-searching",
+        "status-speaking",
+        "status-navigation"
+      );
+      if (currentMode === "NAVIGATION") {
+        pocketStatusPill.classList.add("status-navigation");
+        pocketStatusLabel.textContent = "NAVIGATION";
+      } else {
+        const act = companionActivity || "COMPANION";
+        pocketStatusLabel.textContent = act;
+        if (act === "LISTENING") pocketStatusPill.classList.add("status-listening");
+        else if (act === "SEARCHING") pocketStatusPill.classList.add("status-searching");
+        else if (act === "SPEAKING") pocketStatusPill.classList.add("status-speaking");
+        else pocketStatusPill.classList.add("status-companion");
+      }
+    }
+    if (pocketGpsLine) {
+      const locText = contextLocation ? contextLocation.textContent : "";
+      const gpsText = gpsReadout ? gpsReadout.textContent : "";
+      pocketGpsLine.textContent = locText && gpsText ? `${locText} · ${gpsText}` : (locText || gpsText || "Live GPS");
+    }
+    if (btnPocketPauseMute && pocketPauseMuteTitle && pocketPauseMuteSub) {
+      const isPausedOrMuted = currentSimState === "paused" || !handsFreeEnabled;
+      btnPocketPauseMute.classList.toggle("pocket-muted", isPausedOrMuted);
+      if (isPausedOrMuted) {
+        pocketPauseMuteTitle.textContent = "Resume / Unmute Mic";
+        pocketPauseMuteSub.textContent = "Restart walk & live hands-free mic";
+      } else {
+        pocketPauseMuteTitle.textContent = "Pause / Mute Mic";
+        pocketPauseMuteSub.textContent = "Hold walk & mute hands-free mic";
+      }
+    }
+  }
+
   function renderHeaderState() {
     modeBanner.classList.remove(...BANNER_CLASSES, "mode-storytelling");
     if (currentMode === "NAVIGATION") {
       modeBanner.classList.add("mode-navigation");
       modeLabel.textContent = "NAVIGATION";
       modeReason.textContent = companionDetail || "Manual navigation alert";
+      syncPocketModeUI();
       return;
     }
 
     const activity = companionActivity || "COMPANION";
     modeLabel.textContent = activity;
-    modeReason.textContent = companionDetail || "Chinatown, Singapore";
+    const defaultArea = selectedSource === "live_gps" ? "Live GPS" : "Chinatown, Singapore";
+    modeReason.textContent = companionDetail || defaultArea;
 
     if (activity === "LISTENING") {
       modeBanner.classList.add("mode-listening");
@@ -218,6 +380,7 @@
     } else {
       modeBanner.classList.add("mode-companion");
     }
+    syncPocketModeUI();
   }
 
   function setCompanionActivity(activity, detail) {
@@ -240,10 +403,11 @@
       companionDetail = "Push-to-Talk active";
     } else {
       companionActivity = "COMPANION";
+      const areaLabel = selectedSource === "live_gps" ? "Live GPS" : "Chinatown, Singapore";
       companionDetail =
         wsConnected && sessionStarted && handsFreeEnabled
-          ? "Chinatown, Singapore · Hands-free listening"
-          : "Chinatown, Singapore · Ready";
+          ? `${areaLabel} · Hands-free listening`
+          : `${areaLabel} · Ready`;
     }
     renderHeaderState();
     updateWedgeStyle();
@@ -252,15 +416,27 @@
 
   function updateStepUI(step, state) {
     const safeStep = Math.max(0, Number(step) || 0);
-    const pct = totalSteps > 0 ? Math.min(100, Math.round((safeStep / totalSteps) * 100)) : 0;
-    stepPill.textContent = `Step ${safeStep} / ${totalSteps}`;
-    stepProgressBar.style.width = `${pct}%`;
     if (state) {
       currentSimState = state;
       simStateLabel.textContent = `State: ${state}`;
       btnPause.disabled = !wsConnected || state !== "playing";
     }
+    if (selectedSource === "live_gps") {
+      const distLabel = `${Math.round(liveWalkDistanceM)} m`;
+      const accLabel = lastGpsAccuracyM != null ? `±${Math.round(lastGpsAccuracyM)}m` : "acquiring";
+      stepPill.textContent = gpsHasInitialLock ? `LIVE · ${distLabel}` : "LIVE GPS";
+      stepProgressBar.style.width = gpsHasInitialLock ? "100%" : "0%";
+      stepDetailLabel.textContent = gpsHasInitialLock
+        ? `Live GPS · ${distLabel} walked · ${accLabel}`
+        : "Live GPS · Waiting for device GPS lock";
+      syncPocketModeUI();
+      return;
+    }
+    const pct = totalSteps > 0 ? Math.min(100, Math.round((safeStep / totalSteps) * 100)) : 0;
+    stepPill.textContent = `Step ${safeStep} / ${totalSteps}`;
+    stepProgressBar.style.width = `${pct}%`;
     stepDetailLabel.textContent = `Step ${safeStep} / ${totalSteps} · Pagoda St -> Maxwell Food Centre`;
+    syncPocketModeUI();
   }
 
   function updatePreferenceUI(pref, triggerText) {
@@ -357,7 +533,7 @@
       strokeColor: "#f472b6",
       strokeOpacity: 0.9,
       strokeWeight: 5,
-      map: gMap,
+      map: selectedSource === "simulator" ? gMap : null,
     });
 
     gWalkedTrailLine = new google.maps.Polyline({
@@ -397,11 +573,31 @@
 
     gMapsReady = true;
     mapFallbackCanvas.style.display = "none";
-    mapStatusBadge.textContent = "Google Maps Live · Chinatown";
+    mapStatusBadge.textContent =
+      selectedSource === "live_gps"
+        ? "Google Maps Live · Worldwide GPS"
+        : "Google Maps Live · Chinatown";
     logEvent("Google Maps JS initialized");
 
     if (latestFix) updateMapPosition(latestFix);
     if (latestCandidates.length > 0) updateMapCandidates(latestCandidates);
+  }
+
+  function syncRoutePreviewVisibility() {
+    if (gRoutePreviewLine) {
+      gRoutePreviewLine.setMap(selectedSource === "simulator" && gMapsReady ? gMap : null);
+    }
+    if (gMapsReady) {
+      mapStatusBadge.textContent =
+        selectedSource === "live_gps"
+          ? "Google Maps Live · Worldwide GPS"
+          : "Google Maps Live · Chinatown";
+    } else if (mapStatusBadge) {
+      mapStatusBadge.textContent =
+        selectedSource === "live_gps"
+          ? "Vector Radar · Live GPS"
+          : "Vector Radar Fallback · Chinatown";
+    }
   }
 
   function activateFallbackMap(reasonText) {
@@ -463,16 +659,31 @@
 
   function updateMapPosition(fix) {
     latestFix = fix;
-    gpsReadout.textContent = `Heading ${Math.round(fix.heading_deg)}° · ${Number(fix.speed_mps).toFixed(1)} m/s`;
-    if (contextLocation) {
-      const segName = SEGMENT_LABELS[fix.segment] || "Chinatown, Singapore";
-      contextLocation.textContent = `${segName} · Step ${fix.step}/${fix.total_steps}`;
+    if (selectedSource === "live_gps") {
+      const accStr = lastGpsAccuracyM != null ? `±${Math.round(lastGpsAccuracyM)}m` : "live";
+      gpsReadout.textContent = `GPS ${accStr} · Heading ${Math.round(fix.heading_deg)}° · ${Number(fix.speed_mps).toFixed(1)} m/s`;
+      if (contextLocation) {
+        const distLabel = `${Math.round(liveWalkDistanceM)} m`;
+        contextLocation.textContent = `Live GPS · ${fix.lat.toFixed(5)}, ${fix.lon.toFixed(5)} · ${distLabel}`;
+      }
+    } else {
+      gpsReadout.textContent = `Heading ${Math.round(fix.heading_deg)}° · ${Number(fix.speed_mps).toFixed(1)} m/s`;
+      if (contextLocation) {
+        const segName = SEGMENT_LABELS[fix.segment] || "Chinatown, Singapore";
+        contextLocation.textContent = `${segName} · Step ${fix.step}/${fix.total_steps}`;
+      }
     }
+    syncPocketModeUI();
 
-    if (fix.step === 1) {
+    if (fix.step === 1 && selectedSource === "simulator") {
+      walkedTrailCoords = [[fix.lat, fix.lon]];
+    } else if (walkedTrailCoords.length === 0) {
       walkedTrailCoords = [[fix.lat, fix.lon]];
     } else {
-      walkedTrailCoords.push([fix.lat, fix.lon]);
+      const prev = walkedTrailCoords[walkedTrailCoords.length - 1];
+      if (!prev || haversineMeters(prev[0], prev[1], fix.lat, fix.lon) >= 1.0) {
+        walkedTrailCoords.push([fix.lat, fix.lon]);
+      }
     }
 
     if (gMapsReady && gMap) {
@@ -488,7 +699,13 @@
         gWedgePolygon.setPath(fix.wedge.map(([lat, lng]) => ({ lat, lng })));
       }
       updateWedgeStyle();
-      gMap.panTo(pos);
+      if (selectedSource === "live_gps" && !gpsMapCenteredOnce) {
+        gMap.setCenter(pos);
+        gMap.setZoom(18);
+        gpsMapCenteredOnce = true;
+      } else {
+        gMap.panTo(pos);
+      }
     } else {
       renderFallbackMap();
     }
@@ -603,12 +820,68 @@
 
     ctx.clearRect(0, 0, w, h);
 
-    // Compute Chinatown viewport bounds
-    const minLat = 1.2799;
-    const maxLat = 1.2841;
-    const minLon = 103.8433;
-    const maxLon = 103.8460;
+    // Compute viewport bounds (dynamic around live GPS user, or Chinatown bounds in simulator)
+    let minLat = 1.2799;
+    let maxLat = 1.2841;
+    let minLon = 103.8433;
+    let maxLon = 103.8460;
     const pad = 28;
+
+    if (selectedSource === "live_gps") {
+      if (!latestFix) {
+        // Subtle waiting radar rings when no live GPS fix yet
+        ctx.strokeStyle = "rgba(56, 189, 248, 0.22)";
+        ctx.lineWidth = 1.5;
+        const cx = w / 2;
+        const cy = h / 2;
+        for (const r of [42, 84, 126]) {
+          ctx.beginPath();
+          ctx.arc(cx, cy, r, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+        ctx.fillStyle = "#94a3b8";
+        ctx.font = "600 13px -apple-system, sans-serif";
+        ctx.textAlign = "center";
+        ctx.fillText("Click Play Walk to acquire Live GPS signal", cx, cy + 5);
+        ctx.textAlign = "left";
+        return;
+      }
+
+      const centerLat = latestFix.lat;
+      const centerLon = latestFix.lon;
+      const cosLat = Math.max(0.2, Math.cos((centerLat * Math.PI) / 180));
+      const metersPerDegLat = 111320;
+      const metersPerDegLon = metersPerDegLat * cosLat;
+
+      let halfSpanM = 95;
+      const considerPoint = (lat, lon) => {
+        const dLatM = Math.abs(lat - centerLat) * metersPerDegLat;
+        const dLonM = Math.abs(lon - centerLon) * metersPerDegLon;
+        const distM = Math.max(dLatM, dLonM);
+        if (distM <= 260 && distM + 20 > halfSpanM) {
+          halfSpanM = distM + 20;
+        }
+      };
+      if (Array.isArray(latestFix.wedge)) {
+        for (const [lat, lon] of latestFix.wedge) considerPoint(lat, lon);
+      }
+      for (const cand of latestCandidates) {
+        considerPoint(cand.lat, cand.lon);
+      }
+      for (const [lat, lon] of walkedTrailCoords.slice(-40)) {
+        considerPoint(lat, lon);
+      }
+
+      const aspect = Math.max(0.5, (w - pad * 2) / Math.max(1, h - pad * 2));
+      const halfLatM = halfSpanM;
+      const halfLonM = halfSpanM * aspect;
+      const dLat = halfLatM / metersPerDegLat;
+      const dLon = halfLonM / metersPerDegLon;
+      minLat = centerLat - dLat;
+      maxLat = centerLat + dLat;
+      minLon = centerLon - dLon;
+      maxLon = centerLon + dLon;
+    }
 
     const project = (lat, lon) => {
       const x = pad + ((lon - minLon) / (maxLon - minLon)) * (w - pad * 2);
@@ -630,8 +903,8 @@
       ctx.stroke();
     }
 
-    // Route preview polyline
-    if (routePolylineCoords.length > 1) {
+    // Route preview polyline (Chinatown simulator mode only; hidden in live_gps)
+    if (selectedSource === "simulator" && routePolylineCoords.length > 1) {
       ctx.strokeStyle = "rgba(244, 114, 182, 0.85)";
       ctx.lineWidth = 4;
       ctx.setLineDash([6, 5]);
@@ -1329,15 +1602,583 @@
   }
 
   // =========================================================================
+  // Live GPS + Heading Fusion Engine (Real-World Walking Mode)
+  // =========================================================================
+
+  function haversineMeters(lat1, lon1, lat2, lon2) {
+    const R = 6371000;
+    const toRad = (deg) => (deg * Math.PI) / 180;
+    const dLat = toRad(lat2 - lat1);
+    const dLon = toRad(lon2 - lon1);
+    const a =
+      Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+      Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+    return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  }
+
+  function computeBearingDeg(lat1, lon1, lat2, lon2) {
+    const toRad = (deg) => (deg * Math.PI) / 180;
+    const toDeg = (rad) => (rad * 180) / Math.PI;
+    const phi1 = toRad(lat1);
+    const phi2 = toRad(lat2);
+    const dLam = toRad(lon2 - lon1);
+    const y = Math.sin(dLam) * Math.cos(phi2);
+    const x =
+      Math.cos(phi1) * Math.sin(phi2) -
+      Math.sin(phi1) * Math.cos(phi2) * Math.cos(dLam);
+    return (toDeg(Math.atan2(y, x)) + 360) % 360;
+  }
+
+  function smoothHeadingDeg(prevDeg, nextDeg, alpha = 0.45) {
+    const delta = ((nextDeg - prevDeg + 540) % 360) - 180;
+    return (prevDeg + delta * alpha + 360) % 360;
+  }
+
+  async function requestCompassPermissionIfNeeded() {
+    if (
+      typeof DeviceOrientationEvent !== "undefined" &&
+      typeof DeviceOrientationEvent.requestPermission === "function"
+    ) {
+      try {
+        const res = await DeviceOrientationEvent.requestPermission();
+        logEvent(`Compass permission: ${res}`, { event: "compass_permission", data: { state: res } });
+      } catch (err) {
+        logEvent(`Compass permission skipped: ${err.message || err}`);
+      }
+    }
+  }
+
+  function attachCompassListener() {
+    if (compassHandler) return;
+    compassHandler = (evt) => {
+      let heading = null;
+      if (typeof evt.webkitCompassHeading === "number" && Number.isFinite(evt.webkitCompassHeading)) {
+        heading = evt.webkitCompassHeading;
+      } else if (evt.absolute && typeof evt.alpha === "number" && Number.isFinite(evt.alpha)) {
+        heading = (360 - evt.alpha) % 360;
+      }
+      if (heading !== null && heading >= 0) {
+        const norm = ((heading % 360) + 360) % 360;
+        lastCompassHeadingDeg =
+          lastCompassHeadingDeg === null ? norm : smoothHeadingDeg(lastCompassHeadingDeg, norm, 0.25);
+      }
+    };
+    compassEventName =
+      "ondeviceorientationabsolute" in window ? "deviceorientationabsolute" : "deviceorientation";
+    window.addEventListener(compassEventName, compassHandler, true);
+  }
+
+  function detachCompassListener() {
+    if (compassHandler && compassEventName) {
+      window.removeEventListener(compassEventName, compassHandler, true);
+    }
+    compassHandler = null;
+    compassEventName = null;
+  }
+
+  function sendGpsFixPayload(payload) {
+    if (wsConnected && sessionStarted) {
+      lastGpsSentAtMs = Date.now();
+      pendingInitialGpsFix = null;
+      sendJson(payload);
+    } else {
+      pendingInitialGpsFix = payload;
+    }
+  }
+
+  function handleBrowserGeolocation(pos) {
+    if (selectedSource !== "live_gps") return;
+    const coords = pos && pos.coords;
+    if (!coords) return;
+
+    const lat = coords.latitude;
+    const lon = coords.longitude;
+    const accuracy = Number.isFinite(coords.accuracy) ? coords.accuracy : 999;
+    const speed = Number.isFinite(coords.speed) && coords.speed >= 0 ? coords.speed : 0;
+    const rawHeading = coords.heading;
+    const tsMs = pos.timestamp || Date.now();
+
+    // Ignore noisy fixes > 30m once an initial lock is acquired
+    if (gpsHasInitialLock && accuracy > 30) {
+      return;
+    }
+
+    // Heading fusion: GPS heading (when valid & speed >= 0.5 m/s) -> smooth COG (>= 5 m move) -> compass fallback
+    const hasValidGpsHeading =
+      typeof rawHeading === "number" &&
+      Number.isFinite(rawHeading) &&
+      rawHeading >= 0 &&
+      rawHeading <= 360;
+
+    let headingDeg = lastKnownHeadingDeg;
+    if (hasValidGpsHeading && speed >= 0.5) {
+      headingDeg = gpsHasInitialLock
+        ? smoothHeadingDeg(lastKnownHeadingDeg, rawHeading % 360, 0.6)
+        : rawHeading % 360;
+      lastGpsAnchor = { lat, lon };
+    } else if (lastGpsAnchor) {
+      const movedFromAnchor = haversineMeters(lastGpsAnchor.lat, lastGpsAnchor.lon, lat, lon);
+      if (movedFromAnchor >= 5) {
+        const cog = computeBearingDeg(lastGpsAnchor.lat, lastGpsAnchor.lon, lat, lon);
+        headingDeg = gpsHasInitialLock ? smoothHeadingDeg(lastKnownHeadingDeg, cog, 0.45) : cog;
+        lastGpsAnchor = { lat, lon };
+      } else if (lastCompassHeadingDeg !== null) {
+        headingDeg = lastCompassHeadingDeg;
+      }
+    } else {
+      lastGpsAnchor = { lat, lon };
+      if (hasValidGpsHeading) {
+        headingDeg = rawHeading % 360;
+      } else if (lastCompassHeadingDeg !== null) {
+        headingDeg = lastCompassHeadingDeg;
+      }
+    }
+    headingDeg = ((headingDeg % 360) + 360) % 360;
+
+    if (lastLiveFixLatLon) {
+      const stepDist = haversineMeters(lastLiveFixLatLon.lat, lastLiveFixLatLon.lon, lat, lon);
+      if (stepDist >= 2 && stepDist < 250) {
+        liveWalkDistanceM += stepDist;
+      }
+    }
+    lastLiveFixLatLon = { lat, lon };
+
+    const isFirstLock = !gpsHasInitialLock;
+    gpsHasInitialLock = true;
+    lastKnownHeadingDeg = headingDeg;
+    lastGpsAccuracyM = accuracy;
+
+    gpsReadout.textContent = `GPS ±${Math.round(accuracy)}m · Heading ${Math.round(headingDeg)}° · ${speed.toFixed(1)} m/s`;
+    updateStepUI(0, currentSimState);
+    syncPocketModeUI();
+
+    const nowMs = Date.now();
+    if (isFirstLock || nowMs - lastGpsSentAtMs >= 1000) {
+      const fixPayload = {
+        type: "gps_fix",
+        lat,
+        lon,
+        heading_deg: Math.round(headingDeg * 10) / 10,
+        speed_mps: Math.round(speed * 100) / 100,
+        accuracy_m: Math.round(accuracy * 10) / 10,
+        timestamp_ms: Math.round(tsMs),
+      };
+      sendGpsFixPayload(fixPayload);
+      if (isFirstLock) {
+        logEvent(
+          `Live GPS lock acquired (±${Math.round(accuracy)}m · heading ${Math.round(headingDeg)}°)`,
+          { event: "gps_lock", data: { accuracy_m: Math.round(accuracy), heading_deg: Math.round(headingDeg) } }
+        );
+      }
+    }
+  }
+
+  function handleBrowserGeolocationError(err) {
+    const codeMap = {
+      1: "Permission denied",
+      2: "Position unavailable",
+      3: "Signal timeout",
+    };
+    const reason = (err && codeMap[err.code]) || (err && err.message) || "Unknown GPS error";
+    gpsReadout.textContent = `GPS error: ${reason}`;
+    syncPocketModeUI();
+    logEvent(`Live GPS error: ${reason}`, {
+      event: "gps_error",
+      data: { code: err ? err.code : null, reason },
+    });
+  }
+
+  function startLiveGpsWatch() {
+    if (selectedSource !== "live_gps") return;
+    if (!navigator.geolocation) {
+      gpsReadout.textContent = "GPS unavailable on this browser";
+      logEvent("Browser does not support Geolocation API", { event: "gps_unsupported" });
+      return;
+    }
+    if (gpsWatchId !== null) return;
+
+    attachCompassListener();
+    if (!gpsHasInitialLock) {
+      gpsReadout.textContent = "GPS acquiring lock...";
+      if (contextLocation) {
+        contextLocation.textContent = "Live GPS · Acquiring signal...";
+      }
+      syncPocketModeUI();
+    }
+
+    gpsWatchId = navigator.geolocation.watchPosition(
+      handleBrowserGeolocation,
+      handleBrowserGeolocationError,
+      {
+        enableHighAccuracy: true,
+        maximumAge: 1000,
+        timeout: 10000,
+      }
+    );
+    logEvent("Started live GPS watchPosition (high accuracy, <=1 Hz)", { event: "gps_watch_start" });
+  }
+
+  function stopLiveGpsWatch() {
+    if (gpsWatchId !== null && navigator.geolocation) {
+      try {
+        navigator.geolocation.clearWatch(gpsWatchId);
+      } catch (_) {}
+      gpsWatchId = null;
+      logEvent("Stopped live GPS watchPosition", { event: "gps_watch_stop" });
+    }
+    detachCompassListener();
+  }
+
+  function resetLiveGpsState() {
+    stopLiveGpsWatch();
+    gpsHasInitialLock = false;
+    gpsMapCenteredOnce = false;
+    lastGpsSentAtMs = 0;
+    lastGpsAnchor = null;
+    lastGpsAccuracyM = null;
+    liveWalkDistanceM = 0;
+    lastLiveFixLatLon = null;
+    pendingInitialGpsFix = null;
+  }
+
+  // =========================================================================
+  // Source Mode Selector (Live GPS vs. Chinatown Simulator)
+  // =========================================================================
+
+  function setSelectedSource(source, fromUser = false) {
+    if (source !== "live_gps" && source !== "simulator") return;
+    const changed = source !== selectedSource;
+    if (fromUser && changed) {
+      resetLiveGpsState();
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+        flushTelemetryOverWs();
+        stopLocalAudioPlayback(null);
+        sessionStarted = false;
+        currentSimState = "idle";
+        try {
+          ws.close();
+        } catch (_) {}
+      }
+    }
+
+    selectedSource = source;
+    if (btnSourceLiveGps) {
+      const isLive = source === "live_gps";
+      btnSourceLiveGps.classList.toggle("seg-active", isLive);
+      btnSourceLiveGps.setAttribute("aria-pressed", String(isLive));
+    }
+    if (btnSourceSimulator) {
+      const isSim = source === "simulator";
+      btnSourceSimulator.classList.toggle("seg-active", isSim);
+      btnSourceSimulator.setAttribute("aria-pressed", String(isSim));
+    }
+
+    if (btnPlaySub) {
+      btnPlaySub.textContent =
+        source === "live_gps"
+          ? "Start real-world walk + live GPS"
+          : "Start / Resume 24-step walk + audio";
+    }
+    if (mapSubtitle) {
+      mapSubtitle.textContent =
+        source === "live_gps"
+          ? "Live Worldwide GPS · 60 m / ±35° Forward Vector Buffer"
+          : "Chinatown, Singapore · 60 m / ±35° Forward Vector Buffer";
+    }
+
+    if (!sessionStarted || (fromUser && changed)) {
+      activePoiId = null;
+      walkedTrailCoords = [];
+      latestFix = null;
+      latestCandidates = [];
+      gpsMapCenteredOnce = false;
+      liveWalkDistanceM = 0;
+      lastLiveFixLatLon = null;
+      lastGpsAnchor = null;
+      gpsHasInitialLock = false;
+      lastGpsAccuracyM = null;
+      pendingInitialGpsFix = null;
+      gpsReadout.textContent =
+        source === "live_gps" ? "GPS idle · Tap Play Walk" : "Heading --° · -- m/s";
+      if (contextLocation) {
+        contextLocation.textContent =
+          source === "live_gps"
+            ? "Live GPS · Ready to walk anywhere"
+            : "Pagoda Street · Chinatown, Singapore";
+      }
+      companionDetail = source === "live_gps" ? "Live GPS · Ready" : "Chinatown, Singapore · Ready";
+      renderHeaderState();
+      updateStepUI(0, "idle");
+      modelCaptionText.textContent =
+        source === "live_gps"
+          ? 'Click "Play Walk" to start your live GPS walking audio guide.'
+          : 'Click "Play Walk" to start the live Chinatown audio tour.';
+      syncPocketCaption("model", modelCaptionText.textContent);
+      updateMapCandidates([]);
+      candidatesList.innerHTML =
+        source === "live_gps"
+          ? '<div class="candidate-empty">Click &ldquo;Play Walk&rdquo; to begin scanning nearby places ahead.</div>'
+          : '<div class="candidate-empty">Click &ldquo;Play Walk&rdquo; to begin scanning Chinatown landmarks ahead.</div>';
+      if (gMapsReady && gMap) {
+        if (gWalkedTrailLine) gWalkedTrailLine.setPath([]);
+        if (gWedgePolygon) gWedgePolygon.setPath([]);
+        if (source === "simulator") {
+          if (gUserMarker) gUserMarker.setPosition(CHINATOWN_CENTER);
+          gMap.panTo(CHINATOWN_CENTER);
+          gMap.setZoom(17);
+        }
+      }
+    }
+
+    syncRoutePreviewVisibility();
+    renderFallbackMap();
+    if (fromUser && changed) {
+      logEvent(`Walk source switched to ${source}`, { event: "source_changed", data: { source } });
+    }
+  }
+
+  // =========================================================================
+  // Pocket Mode + Screen Wake Lock
+  // =========================================================================
+
+  function setWakeLockLabel(text) {
+    if (pocketWakeStatus) {
+      pocketWakeStatus.textContent = text;
+    }
+  }
+
+  async function acquireWakeLock() {
+    if (!("wakeLock" in navigator) || !navigator.wakeLock || typeof navigator.wakeLock.request !== "function") {
+      setWakeLockLabel("Wake Lock: Unsupported");
+      return;
+    }
+    try {
+      if (wakeLockSentinel) {
+        try {
+          await wakeLockSentinel.release();
+        } catch (_) {}
+        wakeLockSentinel = null;
+      }
+      wakeLockSentinel = await navigator.wakeLock.request("screen");
+      setWakeLockLabel("Wake Lock: ON");
+      wakeLockSentinel.addEventListener("release", () => {
+        wakeLockSentinel = null;
+        if (pocketModeActive) {
+          setWakeLockLabel("Wake Lock: Released");
+        }
+      });
+    } catch (err) {
+      setWakeLockLabel("Wake Lock: Unavailable");
+      logEvent(`Screen Wake Lock unavailable: ${err.message || err}`);
+    }
+  }
+
+  async function releaseWakeLock() {
+    if (wakeLockSentinel) {
+      try {
+        await wakeLockSentinel.release();
+      } catch (_) {}
+      wakeLockSentinel = null;
+    }
+    setWakeLockLabel("Wake Lock: OFF");
+  }
+
+  async function enterPocketMode() {
+    if (!pocketOverlay) return;
+    pocketModeActive = true;
+    pocketOverlay.hidden = false;
+    document.body.style.overflow = "hidden";
+    syncPocketModeUI();
+    await acquireWakeLock();
+    logEvent("Entered Pocket Mode", { event: "pocket_mode", data: { active: true } });
+  }
+
+  async function exitPocketMode() {
+    if (!pocketOverlay) return;
+    pocketModeActive = false;
+    pocketOverlay.hidden = true;
+    document.body.style.overflow = "";
+    await releaseWakeLock();
+    logEvent("Exited Pocket Mode", { event: "pocket_mode", data: { active: false } });
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && pocketModeActive) {
+      acquireWakeLock();
+    }
+  });
+
+  // =========================================================================
+  // Past Sessions Debug Telemetry Viewer
+  // =========================================================================
+
+  function formatSessionTimestamp(isoStr) {
+    if (!isoStr) return "Unknown time";
+    const dt = new Date(isoStr);
+    if (Number.isNaN(dt.getTime())) return String(isoStr);
+    return dt.toLocaleString(undefined, {
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  }
+
+  function formatSessionDuration(startedAt, endedAt) {
+    if (!startedAt || !endedAt) return null;
+    const s = Date.parse(startedAt);
+    const e = Date.parse(endedAt);
+    if (!Number.isFinite(s) || !Number.isFinite(e) || e < s) return null;
+    const totalSec = Math.round((e - s) / 1000);
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    return mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
+  }
+
+  async function loadSessionTelemetry(session) {
+    if (!session || !session.session_id) return;
+    selectedPastSessionId = session.session_id;
+    selectedPastSessionLogText = "";
+    if (btnCopySessionLog) btnCopySessionLog.disabled = true;
+    if (sessionDetailTitle) {
+      const src = session.source === "live_gps" ? "Live GPS" : "Simulator";
+      sessionDetailTitle.textContent = `${src} · ${formatSessionTimestamp(session.started_at || session.updated_at)} · ${session.session_id.slice(0, 12)}`;
+    }
+    if (sessionLogContent) {
+      sessionLogContent.textContent = "Loading telemetry log...";
+    }
+
+    // Highlight active item
+    if (sessionsList) {
+      for (const el of sessionsList.querySelectorAll(".session-item")) {
+        el.classList.toggle("active", el.dataset.sessionId === session.session_id);
+      }
+    }
+
+    try {
+      const resp = await fetch(
+        `/api/sessions/${encodeURIComponent(session.session_id)}/telemetry?format=text`
+      );
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const text = await resp.text();
+      selectedPastSessionLogText = text || "(No telemetry entries recorded for this session)";
+      if (sessionLogContent) {
+        sessionLogContent.textContent = selectedPastSessionLogText;
+      }
+      if (btnCopySessionLog) {
+        btnCopySessionLog.disabled = !text;
+      }
+    } catch (err) {
+      if (sessionLogContent) {
+        sessionLogContent.textContent = `Failed to load telemetry: ${err.message || err}`;
+      }
+    }
+  }
+
+  async function loadPastSessions() {
+    if (!sessionsList) return;
+    sessionsList.innerHTML = '<div class="sessions-empty">Loading saved walks...</div>';
+    try {
+      const resp = await fetch("/api/sessions?limit=20");
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const data = await resp.json();
+      const sessions = Array.isArray(data.sessions) ? data.sessions : [];
+
+      if (sessions.length === 0) {
+        sessionsList.innerHTML =
+          '<div class="sessions-empty">No saved walk sessions yet. Start a walk to record persistent telemetry.</div>';
+        return;
+      }
+
+      sessionsList.innerHTML = "";
+      for (const s of sessions) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "session-item";
+        btn.dataset.sessionId = s.session_id || "";
+        if (s.session_id && s.session_id === selectedPastSessionId) {
+          btn.classList.add("active");
+        }
+
+        const top = document.createElement("div");
+        top.className = "session-item-top";
+
+        const timeEl = document.createElement("span");
+        timeEl.className = "session-item-time";
+        timeEl.textContent = formatSessionTimestamp(s.started_at || s.updated_at);
+
+        const srcBadge = document.createElement("span");
+        const isLive = s.source === "live_gps";
+        srcBadge.className = `session-source-badge ${isLive ? "source-live" : "source-sim"}`;
+        srcBadge.textContent = isLive ? "LIVE GPS" : "SIMULATOR";
+
+        top.appendChild(timeEl);
+        top.appendChild(srcBadge);
+
+        const stats = document.createElement("div");
+        stats.className = "session-item-stats";
+
+        const dur = formatSessionDuration(s.started_at, s.ended_at);
+        const parts = [];
+        if (dur) parts.push(dur);
+        const evCount = Number(s.telemetry_event_count) || 0;
+        parts.push(`${evCount} events`);
+        if (Number(s.distance_m) > 0) {
+          parts.push(`${Math.round(Number(s.distance_m))}m`);
+        }
+        const bargeIns = Number(s.barge_in_count) || 0;
+        parts.push(`${bargeIns} barge-ins`);
+
+        const mainStatsSpan = document.createElement("span");
+        mainStatsSpan.textContent = parts.join(" · ");
+        stats.appendChild(mainStatsSpan);
+
+        const errCount = Number(s.error_count) || 0;
+        if (errCount > 0) {
+          const errSpan = document.createElement("span");
+          errSpan.className = "session-stat-err";
+          errSpan.textContent = `· ${errCount} err`;
+          stats.appendChild(errSpan);
+        }
+
+        btn.appendChild(top);
+        btn.appendChild(stats);
+        btn.addEventListener("click", () => loadSessionTelemetry(s));
+        sessionsList.appendChild(btn);
+      }
+    } catch (err) {
+      sessionsList.innerHTML = `<div class="sessions-empty">Failed to load sessions: ${err.message || err}</div>`;
+    }
+  }
+
+  function openSessionsModal() {
+    if (!sessionsModal) return;
+    flushTelemetryOverWs();
+    sessionsModal.hidden = false;
+    loadPastSessions();
+  }
+
+  function closeSessionsModal() {
+    if (!sessionsModal) return;
+    sessionsModal.hidden = true;
+  }
+
+  // =========================================================================
   // WebSocket Wire Handler
   // =========================================================================
 
   function connectWebSocketAndPlay() {
     if (ws && ws.readyState === WebSocket.OPEN) {
       if (!sessionStarted) {
-        sendJson({ type: "start", route: "chinatown" });
+        sendJson({ type: "start", route: "chinatown", source: selectedSource });
       } else if (currentSimState !== "playing") {
         sendJson({ type: "control", action: "play" });
+        if (selectedSource === "live_gps") {
+          updateStepUI(0, "playing");
+        }
+      }
+      if (selectedSource === "live_gps") {
+        startLiveGpsWatch();
       }
       return;
     }
@@ -1348,7 +2189,7 @@
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
     const wsUrl = `${proto}//${window.location.host}/ws`;
     setConnectionStatus("CONNECTING");
-    logEvent(`Connecting to ${wsUrl}`);
+    logEvent(`Connecting to ${wsUrl} (source=${selectedSource})`);
 
     ws = new WebSocket(wsUrl);
 
@@ -1366,8 +2207,15 @@
       btnPtt.disabled = false;
       btnReset.disabled = false;
       btnPause.disabled = false;
-      logEvent("WebSocket open -> sending start");
-      sendJson({ type: "start", route: "chinatown" });
+      startTelemetryFlushTimer();
+      logEvent(`WebSocket open -> sending start (source=${selectedSource})`, {
+        event: "ws_open",
+        data: { source: selectedSource },
+      });
+      sendJson({ type: "start", route: "chinatown", source: selectedSource });
+      if (selectedSource === "live_gps") {
+        startLiveGpsWatch();
+      }
     };
 
     ws.onmessage = (evt) => {
@@ -1383,11 +2231,13 @@
 
     ws.onerror = () => {
       setConnectionStatus("WS ERROR", "pill-error");
-      logEvent("WebSocket error");
+      logEvent("WebSocket error", { event: "ws_error" });
     };
 
     ws.onclose = () => {
       stopLocalAudioPlayback(null);
+      stopLiveGpsWatch();
+      stopTelemetryFlushTimer();
       clearBargeInBlockTimer();
       wsConnected = false;
       sessionStarted = false;
@@ -1409,7 +2259,8 @@
       btnReset.disabled = true;
       btnPause.disabled = true;
       updateMicStatusUI();
-      logEvent("WebSocket closed -> flushed playback & reset epoch=0");
+      logEvent("WebSocket closed -> flushed playback & reset epoch=0", { event: "ws_close" });
+      flushTelemetryViaBeacon();
     };
   }
 
@@ -1417,6 +2268,7 @@
     switch (msg.type) {
       case "session_ready":
         sessionStarted = true;
+        activeSessionId = msg.session_id || activeSessionId;
         bargeInBlockedEpoch = -1;
         micFirstChunkLogged = false;
         if (micCtx && micCtx.state === "suspended") {
@@ -1428,7 +2280,20 @@
         modelPill.textContent = `model: ${msg.model || "--"}`;
         telemetryRun.textContent = msg.run_id || "--";
         updateMicStatusUI();
-        logEvent(`session_ready model=${msg.model} run=${msg.run_id} route=${msg.route}`);
+        logEvent(
+          `session_ready session=${msg.session_id} model=${msg.model} run=${msg.run_id} route=${msg.route} source=${selectedSource}`,
+          { event: "session_ready", data: { session_id: msg.session_id, model: msg.model, source: selectedSource } }
+        );
+        if (selectedSource === "live_gps") {
+          currentSimState = "playing";
+          simStateLabel.textContent = "State: playing";
+          btnPause.disabled = false;
+          updateStepUI(0, "playing");
+          if (pendingInitialGpsFix) {
+            sendGpsFixPayload(pendingInitialGpsFix);
+          }
+        }
+        flushTelemetryOverWs();
         break;
 
       case "position":
@@ -1444,7 +2309,8 @@
         updateMapCandidates(msg.candidates);
         if (msg.query_id !== "wedge_refresh") {
           logEvent(
-            `places_result id=${msg.query_id} status=${msg.status} latency=${msg.latency_ms}ms count=${msg.candidates.length}`
+            `places_result id=${msg.query_id} status=${msg.status} latency=${msg.latency_ms}ms count=${msg.candidates.length}`,
+            { event: "places_result", data: { query_id: msg.query_id, status: msg.status, latency_ms: msg.latency_ms, count: msg.candidates.length } }
           );
         }
         break;
@@ -1455,7 +2321,10 @@
           telemetryEpoch.textContent = String(currentEpoch);
           setModeUI(msg.mode, msg.reason);
         }
-        logEvent(`mode=${msg.mode} reason=${msg.reason} epoch=${msg.epoch}`);
+        logEvent(`mode=${msg.mode} reason=${msg.reason} epoch=${msg.epoch}`, {
+          event: "mode",
+          data: { mode: msg.mode, reason: msg.reason },
+        });
         break;
 
       case "narration_start":
@@ -1475,11 +2344,15 @@
         }
         if (msg.kind !== "qa") {
           modelCaptionText.textContent = "...";
+          syncPocketCaption("model", msg.name ? `${msg.name}...` : "...");
         }
         if (latestCandidates.length > 0) {
           updateMapCandidates(latestCandidates);
         }
-        logEvent(`narration_start kind=${msg.kind} epoch=${msg.epoch} utt=${msg.utterance_id}`);
+        logEvent(`narration_start kind=${msg.kind} epoch=${msg.epoch} utt=${msg.utterance_id}`, {
+          event: "narration_start",
+          data: { kind: msg.kind, name: msg.name || "" },
+        });
         break;
 
       case "audio_clear":
@@ -1496,6 +2369,7 @@
         }
         if (msg.role === "user") {
           userCaptionText.textContent = msg.text || "";
+          syncPocketCaption("user", msg.text || "");
           if (currentMode !== "NAVIGATION" && activeSources.size === 0) {
             setCompanionActivity(
               msg.final ? "SEARCHING" : "LISTENING",
@@ -1504,19 +2378,25 @@
           }
         } else {
           modelCaptionText.textContent = msg.text || "";
+          syncPocketCaption("model", msg.text || "");
         }
         break;
 
       case "turn_complete":
         if (msg.epoch < currentEpoch) return;
         completedUtterances.add(msg.utterance_id);
-        logEvent(`turn_complete epoch=${msg.epoch} utt=${msg.utterance_id} audio=${msg.audio_ms}ms`);
+        logEvent(`turn_complete epoch=${msg.epoch} utt=${msg.utterance_id} audio=${msg.audio_ms}ms`, {
+          event: "turn_complete",
+          data: { audio_ms: msg.audio_ms },
+        });
         maybeReportDrained(msg.epoch, msg.utterance_id);
         break;
 
       case "preference_updated":
         updatePreferenceUI(msg.preference, msg.trigger_text);
-        logEvent(`preference_updated: ${msg.preference?.summary || "reset"}`);
+        logEvent(`preference_updated: ${msg.preference?.summary || "reset"}`, {
+          event: "preference_updated",
+        });
         break;
 
       case "sim_state":
@@ -1524,11 +2404,17 @@
         if (msg.state === "idle") {
           sessionStarted = false;
         }
-        logEvent(`sim_state=${msg.state} route=${msg.route} step=${msg.step}`);
+        logEvent(`sim_state=${msg.state} route=${msg.route} step=${msg.step}`, {
+          event: "sim_state",
+          data: { state: msg.state, step: msg.step },
+        });
         break;
 
       case "error":
-        logEvent(`ERROR [${msg.code}] fatal=${msg.fatal}: ${msg.message}`);
+        logEvent(`ERROR [${msg.code}] fatal=${msg.fatal}: ${msg.message}`, {
+          event: "server_error",
+          data: { code: msg.code, fatal: msg.fatal },
+        });
         if (msg.fatal) {
           setConnectionStatus("ERROR", "pill-error");
         }
@@ -1544,18 +2430,87 @@
   // UI Control Wiring
   // =========================================================================
 
+  if (btnSourceLiveGps) {
+    btnSourceLiveGps.addEventListener("click", () => setSelectedSource("live_gps", true));
+  }
+  if (btnSourceSimulator) {
+    btnSourceSimulator.addEventListener("click", () => setSelectedSource("simulator", true));
+  }
+
+  if (btnPocketMode) {
+    btnPocketMode.addEventListener("click", () => enterPocketMode());
+  }
+  if (btnExitPocketMode) {
+    btnExitPocketMode.addEventListener("click", () => exitPocketMode());
+  }
+
+  if (btnPocketPauseMute) {
+    btnPocketPauseMute.addEventListener("click", async () => {
+      const isPausedOrMuted = currentSimState === "paused" || !handsFreeEnabled;
+      if (!isPausedOrMuted) {
+        // Pause walk & mute hands-free mic
+        stopLiveGpsWatch();
+        sendJson({ type: "control", action: "pause" });
+        stopLocalAudioPlayback(null);
+        handsFreeEnabled = false;
+        micSampleQueue = [];
+        if (btnHandsFree) {
+          btnHandsFree.classList.remove("handsfree-on");
+          btnHandsFree.querySelector(".btn-title").textContent = "Hands-Free Voice: OFF";
+          btnHandsFree.querySelector(".btn-sub").textContent = "Using Hold to Talk (PTT) fallback";
+        }
+        currentSimState = "paused";
+        simStateLabel.textContent = "State: paused";
+        btnPause.disabled = true;
+        updateMicStatusUI();
+        syncPocketModeUI();
+        logEvent("Pocket Mode: Paused walk & muted mic", { event: "pocket_pause_mute" });
+      } else {
+        // Resume walk & unmute hands-free mic
+        await ensurePlaybackContext();
+        handsFreeEnabled = true;
+        if (btnHandsFree) {
+          btnHandsFree.classList.add("handsfree-on");
+          btnHandsFree.querySelector(".btn-title").textContent = "Hands-Free Voice: ON";
+          btnHandsFree.querySelector(".btn-sub").textContent = "Speak naturally anytime to barge in & ask Q&A";
+        }
+        await initMicrophoneUpfront();
+        if (micCtx && micCtx.state === "suspended") {
+          await micCtx.resume();
+        }
+        if (selectedSource === "live_gps") {
+          await requestCompassPermissionIfNeeded();
+        }
+        connectWebSocketAndPlay();
+        currentSimState = "playing";
+        simStateLabel.textContent = "State: playing";
+        btnPause.disabled = !wsConnected;
+        updateMicStatusUI();
+        syncPocketModeUI();
+        logEvent("Pocket Mode: Resumed walk & unmuted mic", { event: "pocket_resume_unmute" });
+      }
+    });
+  }
+
   btnPlay.addEventListener("click", async () => {
     await ensurePlaybackContext();
     await initMicrophoneUpfront();
     if (micCtx && micCtx.state === "suspended") {
       await micCtx.resume();
     }
+    if (selectedSource === "live_gps") {
+      await requestCompassPermissionIfNeeded();
+    }
     connectWebSocketAndPlay();
   });
 
   btnPause.addEventListener("click", () => {
+    stopLiveGpsWatch();
     sendJson({ type: "control", action: "pause" });
-    logEvent("Clicked Pause");
+    if (selectedSource === "live_gps") {
+      updateStepUI(0, "paused");
+    }
+    logEvent("Clicked Pause", { event: "pause" });
   });
 
   btnNav.addEventListener("click", async () => {
@@ -1564,10 +2519,12 @@
     navPendingFirstAudio = true;
     metricNavFirstMs.textContent = "...";
     sendJson({ type: "control", action: "force_nav" });
-    logEvent("Clicked Trigger Nav Interrupt -> sent force_nav");
+    logEvent("Clicked Trigger Nav Interrupt -> sent force_nav", { event: "force_nav" });
   });
 
   btnReset.addEventListener("click", () => {
+    resetLiveGpsState();
+    flushTelemetryOverWs();
     navTriggeredAt = null;
     navPendingFirstAudio = false;
     activePoiId = null;
@@ -1584,14 +2541,22 @@
     stopLocalAudioPlayback(null);
     metricClearMs.textContent = "-- ms";
     metricNavFirstMs.textContent = "-- ms";
-    gpsReadout.textContent = "Heading --° · -- m/s";
+    gpsReadout.textContent =
+      selectedSource === "live_gps" ? "GPS idle · Tap Play Walk" : "Heading --° · -- m/s";
     if (contextLocation) {
-      contextLocation.textContent = "Pagoda Street · Chinatown, Singapore";
+      contextLocation.textContent =
+        selectedSource === "live_gps"
+          ? "Live GPS · Ready to walk anywhere"
+          : "Pagoda Street · Chinatown, Singapore";
     }
     userCaptionText.textContent = "Just speak naturally anytime (or hold PTT) to ask questions or steer your guide.";
     modelCaptionText.textContent = 'Reset complete. Click "Play Walk" to start again.';
+    syncPocketCaption("model", modelCaptionText.textContent);
     narrationLabel.textContent = "Reset";
-    setCompanionActivity("COMPANION", "Chinatown, Singapore · Reset");
+    setCompanionActivity(
+      "COMPANION",
+      selectedSource === "live_gps" ? "Live GPS · Reset" : "Chinatown, Singapore · Reset"
+    );
     updateStepUI(0, "idle");
     updateMapCandidates([]);
     if (gMapsReady) {
@@ -1601,7 +2566,7 @@
       renderFallbackMap();
     }
     sendJson({ type: "control", action: "reset" });
-    logEvent("Clicked Reset");
+    logEvent("Clicked Reset", { event: "reset" });
   });
 
   btnHandsFree.addEventListener("click", async () => {
@@ -1621,6 +2586,7 @@
       micSampleQueue = [];
     }
     updateMicStatusUI();
+    syncPocketModeUI();
     logEvent(`Hands-Free Voice toggled: ${handsFreeEnabled ? "ON" : "OFF"}`);
   });
 
@@ -1639,6 +2605,21 @@
     document.body.removeChild(ta);
   }
 
+  function copyTextWithFeedback(text, onDone) {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      navigator.clipboard.writeText(text).then(
+        () => onDone(),
+        () => {
+          fallbackCopyText(text);
+          onDone();
+        }
+      );
+    } else {
+      fallbackCopyText(text);
+      onDone();
+    }
+  }
+
   function flashCopiedState() {
     if (!btnCopyLog || !btnCopyLogLabel) return;
     btnCopyLog.classList.add("copied");
@@ -1653,21 +2634,48 @@
 
   if (btnCopyLog) {
     btnCopyLog.addEventListener("click", () => {
-      const snapshot = logLines.join("\n");
-      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-        navigator.clipboard.writeText(snapshot).then(
-          () => flashCopiedState(),
-          () => {
-            fallbackCopyText(snapshot);
-            flashCopiedState();
-          }
-        );
-      } else {
-        fallbackCopyText(snapshot);
-        flashCopiedState();
+      copyTextWithFeedback(logLines.join("\n"), flashCopiedState);
+    });
+  }
+
+  if (btnPastSessions) {
+    btnPastSessions.addEventListener("click", openSessionsModal);
+  }
+  if (btnRefreshSessions) {
+    btnRefreshSessions.addEventListener("click", loadPastSessions);
+  }
+  if (btnCloseSessions) {
+    btnCloseSessions.addEventListener("click", closeSessionsModal);
+  }
+  if (sessionsModal) {
+    sessionsModal.addEventListener("click", (evt) => {
+      if (evt.target === sessionsModal) {
+        closeSessionsModal();
       }
     });
   }
+  if (btnCopySessionLog) {
+    btnCopySessionLog.addEventListener("click", () => {
+      if (!selectedPastSessionLogText) return;
+      copyTextWithFeedback(selectedPastSessionLogText, () => {
+        if (!btnCopySessionLogLabel) return;
+        btnCopySessionLog.classList.add("copied");
+        btnCopySessionLogLabel.textContent = "Copied ✓";
+        if (copySessionLogResetTimer) clearTimeout(copySessionLogResetTimer);
+        copySessionLogResetTimer = setTimeout(() => {
+          btnCopySessionLog.classList.remove("copied");
+          btnCopySessionLogLabel.textContent = "Copy Log";
+          copySessionLogResetTimer = null;
+        }, 1500);
+      });
+    });
+  }
+
+  document.addEventListener("keydown", (evt) => {
+    if (evt.key === "Escape" && sessionsModal && !sessionsModal.hidden) {
+      closeSessionsModal();
+    }
+  });
 
   btnClearLog.addEventListener("click", () => {
     logLines.length = 0;
@@ -1691,8 +2699,9 @@
     updateMicStatusUI();
     setCompanionActivity("LISTENING", "Push-to-Talk active");
     userCaptionText.textContent = "Listening...";
+    syncPocketCaption("user", "Listening...");
     sendJson({ type: "ptt", state: "down" });
-    logEvent("PTT down -> streaming 16 kHz PCM");
+    logEvent("PTT down -> streaming 16 kHz PCM", { event: "ptt_down" });
   }
 
   function endPtt(evt) {
@@ -1704,7 +2713,7 @@
     updateMicStatusUI();
     setCompanionActivity("SEARCHING", "Checking live context & grounding");
     sendJson({ type: "ptt", state: "up" });
-    logEvent("PTT up -> awaiting Gemini response");
+    logEvent("PTT up -> awaiting Gemini response", { event: "ptt_up" });
   }
 
   btnPtt.addEventListener("pointerdown", (e) => {
@@ -1719,7 +2728,10 @@
   btnPtt.addEventListener("contextmenu", (e) => e.preventDefault());
 
   window.addEventListener("resize", () => renderFallbackMap());
+  window.addEventListener("pagehide", flushTelemetryViaBeacon);
+  window.addEventListener("beforeunload", flushTelemetryViaBeacon);
 
-  // Initialize public config + Google Maps on page load
+  // Apply default Live GPS mode UI state, then initialize public config + Google Maps
+  setSelectedSource(selectedSource, false);
   bootstrapConfigAndMap();
 })();

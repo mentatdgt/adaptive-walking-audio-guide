@@ -8,26 +8,34 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import logging
 import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable
-from typing import Any
+from datetime import datetime, timezone
+from typing import Any, Literal
 
 from app.firestore_store import FirestoreStore
-from app.gemini_live import GuideSession
+from app.gemini_live import GuideSession, build_system_instruction
+from app.geocoder import ReverseGeocoder
 from app.places_client import PlacesClient
 from app.schemas import (
+    PLACES_LIVE_INCLUDED_TYPES,
     PLACES_SEARCH_RADIUS_M,
     SIM_TICK_S,
+    WEDGE_HALF_ANGLE_DEG,
+    WEDGE_REACH_M,
     AudioClearEvent,
     AudioEvent,
     AudioMode,
     Candidate,
     ClientMessage,
+    ClientTelemetryMessage,
     ControlMessage,
     ErrorEvent,
+    GpsFixMessage,
     GuideSessionProtocol,
     MicAudioMessage,
     ModeEvent,
@@ -42,6 +50,7 @@ from app.schemas import (
     POI,
     PositionEvent,
     PositionFix,
+    PositionSource,
     PreferenceUpdatedEvent,
     PttMessage,
     ServerEvent,
@@ -53,13 +62,14 @@ from app.schemas import (
     SimStateEvent,
     StartMessage,
     StateStoreProtocol,
+    TelemetryEntry,
     TranscriptEvent,
     TurnCompleteEvent,
     UserPreference,
     VectorEngineProtocol,
 )
 from app.simulator import ChinatownSimulator
-from app.vector_engine import VectorEngine
+from app.vector_engine import VectorEngine, haversine_m
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +107,10 @@ PHASE1_CHINATOWN_INTRO_PROMPT = (
 
 PHASE1_FORCE_NAV_CUE = "Crossing ahead at Sago Street. Pause and check for turning traffic."
 NAV_SAFETY_TIMEOUT_S = 12.0
+LIVE_GPS_MAX_ACCURACY_M = 35.0
+TELEMETRY_FLUSH_BATCH_SIZE = 30
+TELEMETRY_FLUSH_INTERVAL_S = 10.0
+_RAW_AUDIO_KEYS = frozenset({"pcm_b64", "pcm_bytes", "audio", "raw_pcm"})
 
 
 def _dedupe_extend(target: list[str], items: list[str]) -> list[str]:
@@ -231,11 +245,17 @@ class WalkSession:
         simulator: ChinatownSimulator | None = None,
         tick_s: float = SIM_TICK_S,
         auto_start_sim: bool = True,
+        geocoder: ReverseGeocoder | None = None,
+        build_label: str = "",
+        owns_places_client: bool | None = None,
     ) -> None:
         self._send_event = send_event
         self.guide: GuideSessionProtocol = guide if guide is not None else GuideSession()
         self.vector_engine: VectorEngineProtocol = (
             vector_engine if vector_engine is not None else VectorEngine()
+        )
+        self._owns_places_client = (
+            (places_client is None) if owns_places_client is None else owns_places_client
         )
         self.places_client: PlacesClientProtocol = (
             places_client if places_client is not None else PlacesClient()
@@ -253,6 +273,8 @@ class WalkSession:
                 tick_s=tick_s,
             )
         )
+        self._owns_geocoder = geocoder is None
+        self.geocoder: ReverseGeocoder = geocoder if geocoder is not None else ReverseGeocoder()
         self._tick_s = tick_s
         self._auto_start_sim = auto_start_sim
 
@@ -264,6 +286,9 @@ class WalkSession:
             step=0,
             epoch=self.guide.epoch,
             mode=AudioMode.STORYTELLING,
+            source=PositionSource.simulator,
+            started_at=datetime.now(timezone.utc).isoformat(),
+            build_label=build_label,
         )
         self.sim_state: SimState = SimState.idle
 
@@ -274,6 +299,7 @@ class WalkSession:
         self._sim_task: asyncio.Task[None] | None = None
         self._nav_return_task: asyncio.Task[None] | None = None
         self._nav_safety_task: asyncio.Task[None] | None = None
+        self._telemetry_flush_task: asyncio.Task[None] | None = None
 
         self._active_nav_epoch: int | None = None
         self._active_nav_utterance_id: str | None = None
@@ -285,16 +311,56 @@ class WalkSession:
         self._query_counter: int = 0
         self._pending_location_context: str | None = None
         self._last_context_segment: int | None = None
+        self._last_context_street: str = ""
         self._proactive_story_paused: bool = False
         self._save_tasks: set[asyncio.Task[None]] = set()
 
+        # Live GPS tracking
+        self._live_gps_step: int = 0
+        self._live_gps_intro_sent: bool = False
+        self._live_gps_last_accepted_point: tuple[float, float] | None = None
+        self._current_street_label: str = ""
+
+        # Batched telemetry recorder
+        self._telemetry_buffer: list[dict[str, Any]] = []
+        self._telemetry_batch_seq: int = 0
+        self._telemetry_last_flush_mono: float = time.monotonic()
+        self._telemetry_flush_lock = asyncio.Lock()
+        self._telemetry_bg_tasks: set[asyncio.Task[None]] = set()
+
     async def close(self) -> None:
-        """Tear down background tasks, save final checkpoint, and close Gemini Live + Places."""
+        """Tear down background tasks, flush telemetry, save final checkpoint, and close resources."""
         if self._closed:
             return
         self._closed = True
         self._cancel_nav_timers()
         await self._stop_sim_loop()
+        await self._stop_telemetry_flush_loop()
+
+        self._record_telemetry(
+            "session_closed",
+            (
+                f"Session closed ({self.checkpoint.source.value}, "
+                f"distance={self.checkpoint.distance_m:.1f}m, "
+                f"barge_ins={self.checkpoint.barge_in_count}, "
+                f"places_queries={self.checkpoint.places_query_count}, "
+                f"errors={self.checkpoint.error_count})"
+            ),
+            data={
+                "source": self.checkpoint.source.value,
+                "distance_m": self.checkpoint.distance_m,
+                "barge_in_count": self.checkpoint.barge_in_count,
+                "places_query_count": self.checkpoint.places_query_count,
+                "error_count": self.checkpoint.error_count,
+            },
+            schedule_flush=False,
+        )
+
+        if self._telemetry_bg_tasks:
+            await asyncio.gather(*list(self._telemetry_bg_tasks), return_exceptions=True)
+        await self._flush_telemetry_buffer(force=True)
+
+        self.checkpoint.ended_at = datetime.now(timezone.utc).isoformat()
 
         # Persist final session checkpoint before tearing down
         if self._save_tasks:
@@ -303,8 +369,11 @@ class WalkSession:
 
         await self.guide.close()
 
-        if isinstance(self.places_client, PlacesClient):
+        if self._owns_places_client and isinstance(self.places_client, PlacesClient):
             await self.places_client.aclose()
+
+        if self._owns_geocoder:
+            await self.geocoder.aclose()
 
         if self._forward_task is not None:
             self._forward_task.cancel()
@@ -338,12 +407,128 @@ class WalkSession:
     def _start_sim_loop(self) -> None:
         if not self._auto_start_sim or self._closed:
             return
+        if self.checkpoint.source != PositionSource.simulator:
+            return
         if self._sim_task is not None and not self._sim_task.done():
             return
         self._sim_task = asyncio.create_task(
             self._sim_loop(),
             name=f"walk-sim-{self.checkpoint.session_id}",
         )
+
+    @staticmethod
+    def _sanitize_telemetry_data(data: dict[str, Any] | None) -> dict[str, Any]:
+        if not data:
+            return {}
+        return {k: v for k, v in data.items() if k not in _RAW_AUDIO_KEYS}
+
+    def _record_telemetry(
+        self,
+        event: str,
+        message: str = "",
+        *,
+        source: Literal["client", "server"] = "server",
+        epoch: int | None = None,
+        utterance_id: str | None = None,
+        data: dict[str, Any] | None = None,
+        schedule_flush: bool = True,
+    ) -> None:
+        """Append a structured high-signal telemetry entry to the async batch buffer."""
+        entry = TelemetryEntry(
+            ts_ms=int(time.time() * 1000),
+            source=source,
+            event=event,
+            epoch=epoch if epoch is not None else self.guide.epoch,
+            utterance_id=utterance_id,
+            message=message,
+            data=self._sanitize_telemetry_data(data),
+        )
+        self._telemetry_buffer.append(entry.model_dump(mode="json"))
+        self.checkpoint.telemetry_event_count += 1
+        if schedule_flush and (
+            len(self._telemetry_buffer) >= TELEMETRY_FLUSH_BATCH_SIZE
+            or (time.monotonic() - self._telemetry_last_flush_mono) >= TELEMETRY_FLUSH_INTERVAL_S
+        ):
+            self._schedule_telemetry_flush()
+
+    def _schedule_telemetry_flush(self) -> None:
+        if self._closed:
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = asyncio.create_task(self._flush_telemetry_buffer(force=False))
+        self._telemetry_bg_tasks.add(task)
+        task.add_done_callback(self._telemetry_bg_tasks.discard)
+
+    def _start_telemetry_flush_loop(self) -> None:
+        if self._closed:
+            return
+        if self._telemetry_flush_task is not None and not self._telemetry_flush_task.done():
+            return
+        self._telemetry_flush_task = asyncio.create_task(
+            self._telemetry_flush_loop(),
+            name=f"walk-telemetry-{self.checkpoint.session_id}",
+        )
+
+    async def _stop_telemetry_flush_loop(self) -> None:
+        if self._telemetry_flush_task is not None:
+            self._telemetry_flush_task.cancel()
+            try:
+                await self._telemetry_flush_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logger.debug("Ignoring telemetry flush loop error on stop", exc_info=True)
+            self._telemetry_flush_task = None
+
+    async def _telemetry_flush_loop(self) -> None:
+        try:
+            while not self._closed:
+                await asyncio.sleep(TELEMETRY_FLUSH_INTERVAL_S)
+                if self._closed:
+                    break
+                await self._flush_telemetry_buffer(force=False)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.debug("Ignoring telemetry periodic flush error", exc_info=True)
+
+    async def _flush_telemetry_buffer(self, force: bool = False) -> None:
+        """Flush buffered server & client telemetry entries to state_store as one batch."""
+        async with self._telemetry_flush_lock:
+            if not self._telemetry_buffer:
+                return
+            elapsed = time.monotonic() - self._telemetry_last_flush_mono
+            if (
+                not force
+                and len(self._telemetry_buffer) < TELEMETRY_FLUSH_BATCH_SIZE
+                and elapsed < TELEMETRY_FLUSH_INTERVAL_S
+            ):
+                return
+
+            batch = list(self._telemetry_buffer)
+            self._telemetry_buffer.clear()
+            self._telemetry_last_flush_mono = time.monotonic()
+
+            if not hasattr(self.state_store, "append_telemetry_batch"):
+                return
+
+            if hasattr(self.state_store, "next_batch_seq"):
+                batch_seq = int(self.state_store.next_batch_seq(self.checkpoint.session_id))
+            else:
+                self._telemetry_batch_seq += 1
+                batch_seq = self._telemetry_batch_seq
+
+            try:
+                await self.state_store.append_telemetry_batch(
+                    self.checkpoint.session_id,
+                    batch_seq,
+                    batch,
+                )
+            except Exception:
+                logger.warning("Failed to flush telemetry batch to state_store", exc_info=True)
 
     async def _emit(self, event: ServerEvent) -> None:
         if self._closed:
@@ -398,6 +583,10 @@ class WalkSession:
             await self._handle_mic_audio(message)
         elif isinstance(message, PlaybackMessage):
             await self._handle_playback(message)
+        elif isinstance(message, GpsFixMessage):
+            await self._handle_gps_fix(message)
+        elif isinstance(message, ClientTelemetryMessage):
+            await self._handle_client_telemetry(message)
 
     async def _ensure_guide_connected(self) -> None:
         if self._connected:
@@ -421,15 +610,38 @@ class WalkSession:
             if not resumed:
                 self.checkpoint.session_id = msg.session_id
 
-        self.checkpoint.route = msg.route or self.checkpoint.route
-        self.simulator.route = self.checkpoint.route
-        if resumed and self.checkpoint.step > 0:
-            self.simulator.step = min(self.checkpoint.step, self.simulator.total_steps)
+        self.checkpoint.source = msg.source
+        if not self.checkpoint.started_at:
+            self.checkpoint.started_at = datetime.now(timezone.utc).isoformat()
+        self.checkpoint.ended_at = None
+
+        if msg.source == PositionSource.live_gps:
+            self.checkpoint.route = (
+                msg.route if (msg.route and msg.route != "chinatown") else "live_gps"
+            )
+            self._live_gps_step = 0
+            self._live_gps_intro_sent = False
+            self._live_gps_last_accepted_point = None
+            self._current_street_label = ""
+        else:
+            self.checkpoint.route = msg.route or self.checkpoint.route
+            self.simulator.route = self.checkpoint.route
+            if resumed and self.checkpoint.step > 0:
+                self.simulator.step = min(self.checkpoint.step, self.simulator.total_steps)
+
+        if not self._connected and isinstance(self.guide, GuideSession):
+            self.guide._system_instruction = build_system_instruction(self.checkpoint.source)
 
         try:
             await self._ensure_guide_connected()
         except Exception as exc:
             logger.exception("Failed to start Gemini Live session")
+            self.checkpoint.error_count += 1
+            self._record_telemetry(
+                "error",
+                f"gemini_connect_failed: {exc}",
+                data={"code": "gemini_connect_failed", "fatal": True},
+            )
             await self._emit(
                 ErrorEvent(
                     code="gemini_connect_failed",
@@ -442,7 +654,22 @@ class WalkSession:
         self._started = True
         self.checkpoint.mode = AudioMode.STORYTELLING
         self.checkpoint.epoch = self.guide.epoch
-        self.sim_state = self.simulator.play()
+        if self.checkpoint.source == PositionSource.live_gps:
+            self.sim_state = SimState.playing
+        else:
+            self.sim_state = self.simulator.play()
+
+        self._start_telemetry_flush_loop()
+        self._record_telemetry(
+            "session_ready",
+            f"Session ready ({self.checkpoint.source.value}, model={self.guide.active_model})",
+            data={
+                "source": self.checkpoint.source.value,
+                "route": self.checkpoint.route,
+                "model": self.guide.active_model,
+                "resumed": resumed,
+            },
+        )
 
         await self._emit(
             SessionReadyEvent(
@@ -470,17 +697,18 @@ class WalkSession:
         )
         await self._maybe_save_checkpoint()
 
-        # Opening Chinatown welcome narration
-        await self.guide.narrate_poi(
-            poi_name="Pagoda Street & Sri Mariamman Temple",
-            poi_id="phase1_intro_chinatown",
-            prompt_context=PHASE1_CHINATOWN_INTRO_PROMPT,
-            preference=self.checkpoint.preference,
-            kind=NarrationKind.intro,
-        )
+        if self.checkpoint.source == PositionSource.simulator:
+            # Opening Chinatown welcome narration
+            await self.guide.narrate_poi(
+                poi_name="Pagoda Street & Sri Mariamman Temple",
+                poi_id="phase1_intro_chinatown",
+                prompt_context=PHASE1_CHINATOWN_INTRO_PROMPT,
+                preference=self.checkpoint.preference,
+                kind=NarrationKind.intro,
+            )
 
-        # Launch 24-step deterministic walk loop
-        self._start_sim_loop()
+            # Launch 24-step deterministic walk loop
+            self._start_sim_loop()
 
     async def _trigger_nav_interrupt(self, cue_text: str, reason: str) -> None:
         self._cancel_nav_timers()
@@ -528,9 +756,14 @@ class WalkSession:
                 )
                 return
 
-            nav_ev = self.simulator.build_force_nav_event()
+            if self.checkpoint.source == PositionSource.live_gps:
+                area = self._current_street_label or "the junction ahead"
+                cue_text = f"Crossing ahead near {area}. Pause and check for turning traffic."
+            else:
+                nav_ev = self.simulator.build_force_nav_event()
+                cue_text = nav_ev.cue_hint or PHASE1_FORCE_NAV_CUE
             await self._trigger_nav_interrupt(
-                cue_text=nav_ev.cue_hint or PHASE1_FORCE_NAV_CUE,
+                cue_text=cue_text,
                 reason="force_nav",
             )
 
@@ -568,7 +801,10 @@ class WalkSession:
             await self._reset_run(reason="reset", new_route=None)
 
         elif msg.action == "pause":
-            self.sim_state = self.simulator.pause()
+            if self.checkpoint.source == PositionSource.live_gps:
+                self.sim_state = SimState.paused
+            else:
+                self.sim_state = self.simulator.pause()
             await self._emit(
                 SimStateEvent(
                     state=self.sim_state,
@@ -580,9 +816,17 @@ class WalkSession:
 
         elif msg.action == "play":
             if not self._started:
-                await self._handle_start(StartMessage(route=self.checkpoint.route))
+                await self._handle_start(
+                    StartMessage(
+                        route=self.checkpoint.route,
+                        source=self.checkpoint.source,
+                    )
+                )
                 return
-            self.sim_state = self.simulator.play()
+            if self.checkpoint.source == PositionSource.live_gps:
+                self.sim_state = SimState.playing
+            else:
+                self.sim_state = self.simulator.play()
             await self._emit(
                 SimStateEvent(
                     state=self.sim_state,
@@ -590,7 +834,8 @@ class WalkSession:
                     step=self.checkpoint.step,
                 )
             )
-            self._start_sim_loop()
+            if self.checkpoint.source == PositionSource.simulator:
+                self._start_sim_loop()
 
     async def _handle_set_route(self, msg: SetRouteMessage) -> None:
         await self._reset_run(reason="set_route", new_route=msg.route)
@@ -608,7 +853,13 @@ class WalkSession:
         self._cached_pois = []
         self._pending_location_context = None
         self._last_context_segment = None
+        self._last_context_street = ""
         self._proactive_story_paused = False
+        self._live_gps_step = 0
+        self._live_gps_intro_sent = False
+        self._live_gps_last_accepted_point = None
+        self._current_street_label = ""
+        self.geocoder.reset()
 
         self.sim_state = self.simulator.reset(route=new_route)
 
@@ -622,6 +873,7 @@ class WalkSession:
         if new_route:
             self.checkpoint.route = new_route
         self.checkpoint.step = 0
+        self.checkpoint.distance_m = 0.0
         self.checkpoint.epoch = new_epoch
         self.checkpoint.mode = AudioMode.STORYTELLING
         self.checkpoint.mentioned_poi_ids = []
@@ -694,6 +946,104 @@ class WalkSession:
             logger.debug("Dropping malformed base64 mic_audio chunk")
             return
         await self.guide.send_mic(pcm_bytes)
+
+    async def _handle_gps_fix(self, msg: GpsFixMessage) -> None:
+        """Process a live GPS coordinate fix from the browser Geolocation API."""
+        if (
+            not self._started
+            or self.checkpoint.source != PositionSource.live_gps
+            or self.sim_state != SimState.playing
+        ):
+            return
+
+        # Ignore noisy fixes (> 35m accuracy) once an initial lock has been accepted
+        if self._live_gps_step > 0 and msg.accuracy_m > LIVE_GPS_MAX_ACCURACY_M:
+            logger.debug(
+                "Ignoring noisy live GPS fix (accuracy_m=%.1f > %.1f)",
+                msg.accuracy_m,
+                LIVE_GPS_MAX_ACCURACY_M,
+            )
+            return
+
+        if self._live_gps_last_accepted_point is not None:
+            step_dist = haversine_m(
+                self._live_gps_last_accepted_point[0],
+                self._live_gps_last_accepted_point[1],
+                msg.lat,
+                msg.lon,
+            )
+            self.checkpoint.distance_m = round(self.checkpoint.distance_m + step_dist, 1)
+        self._live_gps_last_accepted_point = (msg.lat, msg.lon)
+
+        self._live_gps_step += 1
+        heading_deg = float(msg.heading_deg) % 360.0
+        wedge = self.vector_engine.compute_wedge_polygon(
+            lat=msg.lat,
+            lon=msg.lon,
+            heading_deg=heading_deg,
+            reach_m=WEDGE_REACH_M,
+            half_angle_deg=WEDGE_HALF_ANGLE_DEG,
+        )
+
+        self._current_street_label = await self.geocoder.reverse_geocode(msg.lat, msg.lon)
+
+        fix = PositionFix(
+            step=self._live_gps_step,
+            total_steps=0,
+            segment=0,
+            lat=msg.lat,
+            lon=msg.lon,
+            heading_deg=round(heading_deg, 1),
+            speed_mps=round(max(0.0, float(msg.speed_mps)), 2),
+            wedge=wedge,
+        )
+
+        send_intro_now = not self._live_gps_intro_sent
+        await self.on_position_fix(fix, suppress_poi_narration=send_intro_now)
+
+        if send_intro_now:
+            self._live_gps_intro_sent = True
+            if (
+                self._connected
+                and not self._proactive_story_paused
+                and not getattr(self.guide, "_qa_open", False)
+                and not getattr(self.guide, "_user_speech_active", False)
+                and not self.guide.is_speaking_or_busy()
+            ):
+                area_label = (
+                    self._current_street_label
+                    or f"coordinates {msg.lat:.4f}, {msg.lon:.4f}"
+                )
+                intro_prompt = (
+                    f"Starting live walk near {area_label}. Give a calm, understated "
+                    f"2-sentence welcome acknowledging the surroundings and letting the "
+                    f"listener know they can walk at their own pace or ask anything along the way."
+                )
+                await self.guide.narrate_poi(
+                    poi_name=area_label,
+                    poi_id="live_gps_intro",
+                    prompt_context=intro_prompt,
+                    preference=self.checkpoint.preference,
+                    kind=NarrationKind.intro,
+                )
+
+    async def _handle_client_telemetry(self, msg: ClientTelemetryMessage) -> None:
+        """Ingest batched client telemetry entries into the shared telemetry buffer."""
+        if not msg.entries:
+            return
+        for entry in msg.entries:
+            if entry.event in ("mic_audio", "audio"):
+                continue
+            item = entry.model_dump(mode="json")
+            item["data"] = self._sanitize_telemetry_data(item.get("data"))
+            self._telemetry_buffer.append(item)
+            self.checkpoint.telemetry_event_count += 1
+
+        if (
+            len(self._telemetry_buffer) >= TELEMETRY_FLUSH_BATCH_SIZE
+            or (time.monotonic() - self._telemetry_last_flush_mono) >= TELEMETRY_FLUSH_INTERVAL_S
+        ):
+            self._schedule_telemetry_flush()
 
     async def _handle_playback(self, msg: PlaybackMessage) -> None:
         if (
@@ -786,6 +1136,40 @@ class WalkSession:
                 # before any mode transitions or background checkpoint saves!
                 await self._emit(event)
 
+                # Record high-signal server telemetry milestones (NEVER raw AudioEvent PCM!)
+                if isinstance(event, AudioClearEvent):
+                    if event.reason in ("voice_barge_in", "ptt"):
+                        self.checkpoint.barge_in_count += 1
+                    self._record_telemetry(
+                        "audio_clear",
+                        f"Audio cleared (reason={event.reason}, epoch={event.epoch})",
+                        epoch=event.epoch,
+                        data={"reason": event.reason},
+                    )
+                elif isinstance(event, NarrationStartEvent):
+                    self._record_telemetry(
+                        "narration_start",
+                        f"Narration start ({event.kind.value}: {event.name or event.utterance_id})",
+                        epoch=event.epoch,
+                        utterance_id=event.utterance_id,
+                        data={"kind": event.kind.value, "poi_id": event.poi_id, "name": event.name},
+                    )
+                elif isinstance(event, TurnCompleteEvent):
+                    self._record_telemetry(
+                        "turn_complete",
+                        f"Turn complete ({event.utterance_id}, audio={event.audio_ms}ms)",
+                        epoch=event.epoch,
+                        utterance_id=event.utterance_id,
+                        data={"audio_ms": event.audio_ms},
+                    )
+                elif isinstance(event, ErrorEvent):
+                    self.checkpoint.error_count += 1
+                    self._record_telemetry(
+                        "error",
+                        f"Error [{event.code}]: {event.message}",
+                        data={"code": event.code, "fatal": event.fatal},
+                    )
+
                 if isinstance(event, AudioClearEvent) and event.reason in ("voice_barge_in", "ptt"):
                     self._proactive_story_paused = True
 
@@ -804,6 +1188,16 @@ class WalkSession:
                     )
                     if changed:
                         self.checkpoint.preference = updated_pref
+                        self._record_telemetry(
+                            "preference_updated",
+                            f"Preference updated: {updated_pref.summary}",
+                            epoch=event.epoch,
+                            utterance_id=event.utterance_id,
+                            data={
+                                "trigger_text": event.text,
+                                "summary": updated_pref.summary,
+                            },
+                        )
                         await self._emit(
                             PreferenceUpdatedEvent(
                                 preference=updated_pref,
@@ -849,7 +1243,10 @@ class WalkSession:
         """Immediately refresh candidate statuses on the map when preferences change."""
         if self._last_fix is None:
             return
-        active_pois = self._cached_pois or self.simulator.get_fallback_pois()
+        if self.checkpoint.source == PositionSource.live_gps:
+            active_pois = list(self._cached_pois)
+        else:
+            active_pois = self._cached_pois or self.simulator.get_fallback_pois()
         candidates = self.vector_engine.filter_in_wedge(
             fix=self._last_fix,
             pois=active_pois,
@@ -905,7 +1302,14 @@ class WalkSession:
         candidates: list[Candidate],
     ) -> str:
         """Build a concise spatial & Places micro-context snapshot for grounded Q&A."""
-        street_label = self.simulator.get_segment_label(fix.segment)
+        is_live = self.checkpoint.source == PositionSource.live_gps
+        if is_live:
+            street_label = (
+                self._current_street_label or f"coordinates {fix.lat:.4f}, {fix.lon:.4f}"
+            )
+        else:
+            street_label = self.simulator.get_segment_label(fix.segment)
+
         nearby_lines: list[str] = []
         for cand in candidates[:6]:
             types_str = ", ".join(cand.types[:3]) if cand.types else "landmark"
@@ -921,10 +1325,16 @@ class WalkSession:
             nearby_lines.append(
                 f"- {cand.name} ({types_str}): {int(round(cand.distance_m))}m {direction}{tag_str}"
             )
+
+        default_pref_desc = (
+            "Active listener preference: None (open to all local stories)"
+            if is_live
+            else "Active listener preference: None (open to all Chinatown stories)"
+        )
         pref_line = (
             f"Active listener preference: {self.checkpoint.preference.summary}"
             if self.checkpoint.preference.summary
-            else "Active listener preference: None (open to all Chinatown stories)"
+            else default_pref_desc
         )
         nearest = next((c for c in candidates if c.in_wedge), candidates[0] if candidates else None)
         nearest_line = (
@@ -932,15 +1342,28 @@ class WalkSession:
             if nearest is not None
             else "Nearest landmark right now: None in immediate range."
         )
-        orientation_hints = {
-            0: "Behind you: Chinatown MRT Exit A / Pagoda Street entrance. Straight ahead: Pagoda Street toward South Bridge Road.",
-            1: "Behind you (walk back the way you came): Pagoda Street & Chinatown Heritage Centre. Straight ahead: South Bridge Road past Sri Mariamman Temple toward Sago Street.",
-            2: "Behind you (walk back the way you came): Sri Mariamman Temple & Pagoda Street. Straight ahead: South Bridge Road past Buddha Tooth Relic Temple toward Kadayanallur Street.",
-            3: "Behind you (walk back the way you came): Buddha Tooth Relic Temple & Sago Street. Straight ahead: Kadayanallur Street right into Maxwell Food Centre.",
-        }
-        orient_line = orientation_hints.get(fix.segment, orientation_hints[0])
+
+        if is_live:
+            orient_line = self.geocoder.get_orientation_hint(street_label)
+            position_header = (
+                f"LATEST LIVE GPS POSITION (supersedes all earlier streets/fixes — answer 'where am I / what is nearest' from here using ONLY body-relative cues like 'keep walking straight', 'walk back the way you came', 'turn left/right', NEVER compass directions north/south/east/west): "
+                f"{street_label} (live walk, {int(round(self.checkpoint.distance_m))}m walked)."
+            )
+        else:
+            orientation_hints = {
+                0: "Behind you: Chinatown MRT Exit A / Pagoda Street entrance. Straight ahead: Pagoda Street toward South Bridge Road.",
+                1: "Behind you (walk back the way you came): Pagoda Street & Chinatown Heritage Centre. Straight ahead: South Bridge Road past Sri Mariamman Temple toward Sago Street.",
+                2: "Behind you (walk back the way you came): Sri Mariamman Temple & Pagoda Street. Straight ahead: South Bridge Road past Buddha Tooth Relic Temple toward Kadayanallur Street.",
+                3: "Behind you (walk back the way you came): Buddha Tooth Relic Temple & Sago Street. Straight ahead: Kadayanallur Street right into Maxwell Food Centre.",
+            }
+            orient_line = orientation_hints.get(fix.segment, orientation_hints[0])
+            position_header = (
+                f"LATEST LIVE GPS POSITION (supersedes all earlier streets/steps — answer 'where am I / what is nearest' from here using ONLY body-relative cues like 'keep walking straight', 'walk back the way you came', 'turn left/right', NEVER compass directions north/south/east/west): "
+                f"{street_label} (step {fix.step}/{fix.total_steps})."
+            )
+
         lines = [
-            f"LATEST LIVE GPS POSITION (supersedes all earlier streets/steps — answer 'where am I / what is nearest' from here using ONLY body-relative cues like 'keep walking straight', 'walk back the way you came', 'turn left/right', NEVER compass directions north/south/east/west): {street_label} (step {fix.step}/{fix.total_steps}).",
+            position_header,
             f"Walker orientation along route: {orient_line}",
             nearest_line,
             pref_line,
@@ -956,14 +1379,46 @@ class WalkSession:
             and self._connected
             and isinstance(self.guide, GuideSession)
         ):
+            context_preview = self._pending_location_context.splitlines()[0][:120]
             sent = await self.guide.update_location_context(self._pending_location_context)
             if sent:
                 self._pending_location_context = None
+                self._record_telemetry(
+                    "location_context_injected",
+                    f"Location context injected: {context_preview}",
+                    data={"preview": context_preview},
+                )
+
+    async def _search_places_nearby(
+        self,
+        lat: float,
+        lon: float,
+    ) -> tuple[PlacesStatus, int, list[POI]]:
+        """Invoke PlacesClient with worldwide types in live_gps mode and locked types in simulator mode."""
+        if self.checkpoint.source == PositionSource.live_gps:
+            params = inspect.signature(self.places_client.search_nearby).parameters
+            accepts_types = "included_types" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+            if accepts_types:
+                return await self.places_client.search_nearby(
+                    lat=lat,
+                    lon=lon,
+                    radius_m=PLACES_SEARCH_RADIUS_M,
+                    included_types=PLACES_LIVE_INCLUDED_TYPES,
+                )
+        return await self.places_client.search_nearby(
+            lat=lat,
+            lon=lon,
+            radius_m=PLACES_SEARCH_RADIUS_M,
+        )
 
     async def on_position_fix(
         self,
         fix: PositionFix,
         nav_event: NavEvent | None = None,
+        *,
+        suppress_poi_narration: bool = False,
     ) -> list[Candidate]:
         """Process one GPS fix: emit position, query Places if displaced, filter wedge, and narrate.
 
@@ -995,26 +1450,61 @@ class WalkSession:
             )
         )
 
+        is_live = self.checkpoint.source == PositionSource.live_gps
+
         # Query Google Places API (New) when displacement >= 45m or heading shift > 45 deg
         queried_places = False
         if self.vector_engine.should_query(fix, self._last_queried_fix):
             queried_places = True
             self._last_queried_fix = fix
             self._query_counter += 1
+            self.checkpoint.places_query_count += 1
             query_id = f"q_{self._query_counter}"
-            status, latency_ms, pois = await self.places_client.search_nearby(
+
+            self._record_telemetry(
+                "gps_fix",
+                (
+                    f"GPS fix ({fix.lat:.5f}, {fix.lon:.5f}, hdg={fix.heading_deg:.0f}°, "
+                    f"dist={self.checkpoint.distance_m:.1f}m)"
+                ),
+                data={
+                    "lat": fix.lat,
+                    "lon": fix.lon,
+                    "heading_deg": fix.heading_deg,
+                    "speed_mps": fix.speed_mps,
+                    "step": fix.step,
+                    "distance_m": self.checkpoint.distance_m,
+                    "street": self._current_street_label if is_live else self.simulator.get_segment_label(fix.segment),
+                },
+            )
+
+            status, latency_ms, pois = await self._search_places_nearby(
                 lat=fix.lat,
                 lon=fix.lon,
-                radius_m=PLACES_SEARCH_RADIUS_M,
             )
             if status == PlacesStatus.ok and pois:
                 self._cached_pois = pois
-            active_pois = self._cached_pois if self._cached_pois else self.simulator.get_fallback_pois()
+            active_pois = (
+                list(self._cached_pois)
+                if is_live
+                else (self._cached_pois if self._cached_pois else self.simulator.get_fallback_pois())
+            )
             candidates = self.vector_engine.filter_in_wedge(
                 fix=fix,
                 pois=active_pois,
                 mentioned_ids=set(self.checkpoint.mentioned_poi_ids),
                 preference=self.checkpoint.preference,
+            )
+            self._record_telemetry(
+                "places_result",
+                f"Places {query_id}: {status.value} ({len(candidates)} candidates, {latency_ms}ms)",
+                data={
+                    "query_id": query_id,
+                    "status": status.value,
+                    "latency_ms": latency_ms,
+                    "poi_count": len(pois),
+                    "candidate_count": len(candidates),
+                },
             )
             await self._emit(
                 PlacesResultEvent(
@@ -1025,7 +1515,11 @@ class WalkSession:
                 )
             )
         else:
-            active_pois = self._cached_pois if self._cached_pois else self.simulator.get_fallback_pois()
+            active_pois = (
+                list(self._cached_pois)
+                if is_live
+                else (self._cached_pois if self._cached_pois else self.simulator.get_fallback_pois())
+            )
             candidates = self.vector_engine.filter_in_wedge(
                 fix=fix,
                 pois=active_pois,
@@ -1041,17 +1535,22 @@ class WalkSession:
                 )
             )
 
-        # Buffer latest spatial & Places snapshot on Places updates, segment changes, or finish,
+        # Buffer latest spatial & Places snapshot on Places updates, segment/street changes, or finish,
         # and flush immediately whenever Gemini server is idle (auto-flushes on TurnCompleteEvent).
         segment_changed = self._last_context_segment != fix.segment
-        if queried_places or segment_changed or fix.step == fix.total_steps:
+        street_changed = is_live and (self._current_street_label != self._last_context_street)
+        at_sim_finish = (not is_live) and (fix.total_steps > 0) and (fix.step == fix.total_steps)
+        if queried_places or segment_changed or street_changed or at_sim_finish:
             self._last_context_segment = fix.segment
+            if is_live:
+                self._last_context_street = self._current_street_label
             self._pending_location_context = self._build_places_micro_context(fix, candidates)
             await self._flush_pending_location_context()
 
         # Narrate top selected unmentioned POI when in STORYTELLING mode, not paused by barge-in, and guide is free
         if (
-            self._connected
+            not suppress_poi_narration
+            and self._connected
             and self.checkpoint.mode == AudioMode.STORYTELLING
             and not self._proactive_story_paused
             and not getattr(self.guide, "_qa_open", False)
@@ -1063,12 +1562,23 @@ class WalkSession:
                 self.checkpoint.mentioned_poi_ids.append(selected.id)
                 direction = _bearing_direction_phrase(selected.rel_bearing_deg)
                 type_label = ", ".join(selected.types[:3]) if selected.types else "landmark"
-                street_label = self.simulator.get_segment_label(fix.segment)
-                prompt_context = (
-                    f"Along {street_label}, we are approaching {selected.name} ({type_label}), "
-                    f"about {int(round(selected.distance_m))} meters {direction}. "
-                    f"Share a vivid 2-3 sentence story about why it matters to Chinatown, Singapore."
-                )
+                if is_live:
+                    street_label = (
+                        self._current_street_label
+                        or f"coordinates {fix.lat:.4f}, {fix.lon:.4f}"
+                    )
+                    prompt_context = (
+                        f"Near {street_label}, we are approaching {selected.name} ({type_label}), "
+                        f"about {int(round(selected.distance_m))} meters {direction}. "
+                        f"Share a calm, vivid 2-3 sentence story about what makes it notable here."
+                    )
+                else:
+                    street_label = self.simulator.get_segment_label(fix.segment)
+                    prompt_context = (
+                        f"Along {street_label}, we are approaching {selected.name} ({type_label}), "
+                        f"about {int(round(selected.distance_m))} meters {direction}. "
+                        f"Share a vivid 2-3 sentence story about why it matters to Chinatown, Singapore."
+                    )
                 await self.guide.narrate_poi(
                     poi_name=selected.name,
                     poi_id=selected.id,

@@ -3,7 +3,11 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Adaptive Walking Audio Guide — Chinatown Live Telemetry</title>
+  <meta name="theme-color" content="#0b111d" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>Adaptive Walking Audio Guide — Live GPS &amp; Telemetry</title>
+  <link rel="manifest" href="/static/manifest.json" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
@@ -18,7 +22,7 @@
         <span class="pill" id="stepPill">Step 0 / 24</span>
         <span class="pill" id="connPill">DISCONNECTED</span>
         <span class="pill pill-model" id="modelPill">model: --</span>
-        <span class="pill" id="versionPill">v0.2.9 · 2026-12-05 15:50 SGT</span>
+        <span class="pill" id="versionPill">v0.3.0-live-gps · 2026-12-06 12:00 SGT</span>
       </div>
     </div>
     <div class="context-strip" aria-label="Active Location and Steering Context">
@@ -51,7 +55,7 @@
       <div class="pane-header">
         <div>
           <h1>Adaptive Walking Audio Guide</h1>
-          <p class="subtitle">Chinatown, Singapore · 60 m / &plusmn;35&deg; Forward Vector Buffer</p>
+          <p class="subtitle" id="mapSubtitle">Live Worldwide GPS · 60 m / &plusmn;35&deg; Forward Vector Buffer</p>
         </div>
         <div class="gps-readout" id="gpsReadout">Heading --° · -- m/s</div>
       </div>
@@ -93,10 +97,37 @@
 
     <!-- Right Split Pane: Audio Controls, Latency Telemetry, Preference & Live Captions -->
     <section class="telemetry-pane" aria-label="Audio Controls and Live Captions">
+      <div class="source-bar" aria-label="Walk Source Mode and Pocket Mode">
+        <div class="segmented-control" role="group" aria-label="Position Source">
+          <button
+            id="btnSourceLiveGps"
+            class="seg-btn seg-active"
+            type="button"
+            data-source="live_gps"
+            aria-pressed="true"
+          >
+            Live GPS (Real Walk)
+          </button>
+          <button
+            id="btnSourceSimulator"
+            class="seg-btn"
+            type="button"
+            data-source="simulator"
+            aria-pressed="false"
+          >
+            Chinatown Simulator
+          </button>
+        </div>
+        <button id="btnPocketMode" class="btn-pocket-toggle" type="button" title="Enter ultra-dark AMOLED Pocket Mode with screen wake lock">
+          <span class="pocket-icon" aria-hidden="true">&#9790;</span>
+          <span>Pocket Mode</span>
+        </button>
+      </div>
+
       <div class="controls-bar">
         <button id="btnPlay" class="btn btn-primary" type="button">
           <span class="btn-title">Play Walk</span>
-          <span class="btn-sub">Start / Resume 24-step walk + audio</span>
+          <span class="btn-sub" id="btnPlaySub">Start real-world walk + live GPS</span>
         </button>
 
         <button id="btnPause" class="btn btn-neutral" type="button" disabled>
@@ -176,6 +207,7 @@
         <div class="log-header">
           <span>Wire Protocol Telemetry</span>
           <div class="log-actions">
+            <button id="btnPastSessions" class="btn-link" type="button" title="View saved walk telemetry logs">Past Sessions</button>
             <button id="btnCopyLog" class="btn-link" type="button" title="Copy telemetry log">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
@@ -190,6 +222,66 @@
       </div>
     </section>
   </main>
+
+  <!-- Ultra-Dark AMOLED Pocket Mode Full-Screen Overlay -->
+  <div id="pocketOverlay" class="pocket-overlay" role="dialog" aria-modal="true" aria-label="Pocket Mode" hidden>
+    <div class="pocket-inner">
+      <div class="pocket-top">
+        <div class="pocket-status-pill status-companion" id="pocketStatusPill">
+          <span class="pocket-status-dot" id="pocketStatusDot"></span>
+          <span id="pocketStatusLabel">COMPANION</span>
+        </div>
+        <span class="pocket-wake-badge" id="pocketWakeStatus">Wake Lock: --</span>
+      </div>
+
+      <div class="pocket-gps-line" id="pocketGpsLine">Live GPS · Ready</div>
+
+      <div class="pocket-caption-card">
+        <div class="pocket-caption-speaker" id="pocketCaptionSpeaker">GUIDE</div>
+        <div class="pocket-caption-text" id="pocketCaptionText">Tap Play Walk, put phone in pocket, and speak naturally anytime.</div>
+      </div>
+
+      <div class="pocket-actions">
+        <button id="btnPocketPauseMute" class="pocket-btn pocket-btn-main" type="button">
+          <span class="pocket-btn-title" id="pocketPauseMuteTitle">Pause / Mute Mic</span>
+          <span class="pocket-btn-sub" id="pocketPauseMuteSub">Hold walk &amp; mute hands-free mic</span>
+        </button>
+        <button id="btnExitPocketMode" class="pocket-btn pocket-btn-exit" type="button">
+          Exit Pocket Mode
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Past Sessions Debug Telemetry Viewer Modal -->
+  <div id="sessionsModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="sessionsModalTitle" hidden>
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <div>
+          <h2 id="sessionsModalTitle">Past Walk Sessions</h2>
+          <p class="modal-subtitle">Persistent server + client telemetry logs</p>
+        </div>
+        <div class="modal-header-actions">
+          <button id="btnRefreshSessions" class="btn-modal-action" type="button">Refresh</button>
+          <button id="btnCloseSessions" class="btn-modal-close" type="button" aria-label="Close">&times;</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div class="sessions-list-pane" id="sessionsList">
+          <div class="sessions-empty">Loading saved walks...</div>
+        </div>
+        <div class="session-detail-pane">
+          <div class="session-detail-header">
+            <span id="sessionDetailTitle" class="session-detail-title">Select a session to inspect telemetry</span>
+            <button id="btnCopySessionLog" class="btn-modal-action" type="button" disabled>
+              <span id="btnCopySessionLogLabel">Copy Log</span>
+            </button>
+          </div>
+          <pre id="sessionLogContent" class="session-log-content">Click a saved walk on the left to load its chronological telemetry log.</pre>
+        </div>
+      </div>
+    </div>
+  </div>
 
   <script src="/static/app.js"></script>
 </body>

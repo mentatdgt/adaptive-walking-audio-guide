@@ -1,7 +1,8 @@
 """Async Google Places API (New) client (`PlacesClientProtocol`).
 
 Strictly enforces locked `PLACES_FIELD_MASK` (no `editorialSummary`) and
-`PLACES_INCLUDED_TYPES` (no `place_of_worship`). Never logs or exposes API keys.
+excludes `place_of_worship` across all requests. Supports optional spatial grid caching
+and custom `included_types` for worldwide Live GPS walks. Never logs or exposes API keys.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ from app.schemas import (
 logger = logging.getLogger(__name__)
 
 PLACES_NEARBY_URL = "https://places.googleapis.com/v1/places:searchNearby"
+MAX_CACHE_ENTRIES = 256
 
 
 class PlacesClient:
@@ -35,11 +37,17 @@ class PlacesClient:
         api_key: str | None = None,
         timeout_s: float = PLACES_TIMEOUT_S,
         http_client: httpx.AsyncClient | None = None,
+        cache_ttl_s: float = 0.0,
     ) -> None:
         self._api_key = api_key if api_key is not None else os.getenv("GOOGLE_PLACES_API_KEY", "")
         self._timeout_s = timeout_s
         self._external_client = http_client is not None
         self._client = http_client
+        self._cache_ttl_s = max(0.0, float(cache_ttl_s))
+        self._cache: dict[
+            tuple[float, float, int, tuple[str, ...]],
+            tuple[float, PlacesStatus, list[POI]],
+        ] = {}
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
@@ -51,15 +59,36 @@ class PlacesClient:
             await self._client.aclose()
             self._client = None
 
+    def _prune_cache(self, now: float) -> None:
+        if len(self._cache) <= MAX_CACHE_ENTRIES:
+            return
+        expired = [k for k, (ts, _, _) in self._cache.items() if (now - ts) > self._cache_ttl_s]
+        for k in expired:
+            self._cache.pop(k, None)
+        while len(self._cache) > MAX_CACHE_ENTRIES:
+            oldest_key = min(self._cache.items(), key=lambda item: item[1][0])[0]
+            self._cache.pop(oldest_key, None)
+
     async def search_nearby(
         self,
         lat: float,
         lon: float,
         radius_m: float = PLACES_SEARCH_RADIUS_M,
+        included_types: tuple[str, ...] | list[str] | None = None,
     ) -> tuple[PlacesStatus, int, list[POI]]:
         """Query Google Places API (New) Nearby Search around (lat, lon)."""
         if not self._api_key:
             return PlacesStatus.empty, 0, []
+
+        raw_types = included_types if included_types is not None else PLACES_INCLUDED_TYPES
+        effective_types = [str(t) for t in raw_types if str(t) != "place_of_worship"]
+
+        cache_key = (round(lat, 4), round(lon, 4), int(radius_m), tuple(effective_types))
+        if self._cache_ttl_s > 0.0:
+            now = time.monotonic()
+            cached = self._cache.get(cache_key)
+            if cached is not None and (now - cached[0]) <= self._cache_ttl_s:
+                return cached[1], 0, list(cached[2])
 
         headers = {
             "Content-Type": "application/json",
@@ -67,7 +96,7 @@ class PlacesClient:
             "X-Goog-FieldMask": PLACES_FIELD_MASK,
         }
         payload: dict[str, Any] = {
-            "includedTypes": list(PLACES_INCLUDED_TYPES),
+            "includedTypes": effective_types,
             "maxResultCount": 12,
             "locationRestriction": {
                 "circle": {
@@ -98,6 +127,10 @@ class PlacesClient:
             data = resp.json()
             raw_places = data.get("places") or []
             if not raw_places:
+                if self._cache_ttl_s > 0.0:
+                    now = time.monotonic()
+                    self._cache[cache_key] = (now, PlacesStatus.empty, [])
+                    self._prune_cache(now)
                 return PlacesStatus.empty, latency_ms, []
 
             pois: list[POI] = []
@@ -122,8 +155,16 @@ class PlacesClient:
                 )
 
             if not pois:
+                if self._cache_ttl_s > 0.0:
+                    now = time.monotonic()
+                    self._cache[cache_key] = (now, PlacesStatus.empty, [])
+                    self._prune_cache(now)
                 return PlacesStatus.empty, latency_ms, []
 
+            if self._cache_ttl_s > 0.0:
+                now = time.monotonic()
+                self._cache[cache_key] = (now, PlacesStatus.ok, list(pois))
+                self._prune_cache(now)
             return PlacesStatus.ok, latency_ms, pois
 
         except httpx.TimeoutException:

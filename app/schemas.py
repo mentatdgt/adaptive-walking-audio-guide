@@ -42,6 +42,28 @@ PLACES_INCLUDED_TYPES: list[str] = [
     "market",
 ]
 
+# Broader worldwide walking POI types for Live GPS mode (STRICTLY exclude `place_of_worship`)
+PLACES_LIVE_INCLUDED_TYPES: list[str] = [
+    "historical_landmark",
+    "cultural_landmark",
+    "historical_place",
+    "monument",
+    "museum",
+    "art_gallery",
+    "tourist_attraction",
+    "park",
+    "plaza",
+    "library",
+    "cafe",
+    "restaurant",
+    "bakery",
+    "food_court",
+    "market",
+    "hindu_temple",
+    "buddhist_temple",
+    "shinto_shrine",
+]
+
 # STRICTLY exclude `editorialSummary`
 PLACES_FIELD_MASK: str = (
     "places.id,places.displayName,places.location,places.types,places.primaryTypeDisplayName"
@@ -86,6 +108,11 @@ class PlacesStatus(StrEnum):
     empty = "empty"
     timeout = "timeout"
     error = "error"
+
+
+class PositionSource(StrEnum):
+    simulator = "simulator"
+    live_gps = "live_gps"
 
 
 # =============================================================================
@@ -151,6 +178,15 @@ class SessionCheckpoint(BaseModel):
     last_position: dict[str, Any] | None = None
     mentioned_poi_ids: list[str] = Field(default_factory=list)
     preference: UserPreference = Field(default_factory=UserPreference)
+    source: PositionSource = PositionSource.simulator
+    started_at: str | None = None
+    ended_at: str | None = None
+    build_label: str = ""
+    barge_in_count: int = 0
+    places_query_count: int = 0
+    error_count: int = 0
+    distance_m: float = 0.0
+    telemetry_event_count: int = 0
 
 
 # =============================================================================
@@ -286,6 +322,32 @@ class StartMessage(BaseModel):
     type: Literal["start"] = "start"
     route: str = "chinatown"
     session_id: str | None = None
+    source: PositionSource = PositionSource.simulator
+
+
+class GpsFixMessage(BaseModel):
+    type: Literal["gps_fix"] = "gps_fix"
+    lat: float
+    lon: float
+    heading_deg: float
+    speed_mps: float = 0.0
+    accuracy_m: float = 10.0
+    timestamp_ms: int | None = None
+
+
+class TelemetryEntry(BaseModel):
+    ts_ms: int
+    source: Literal["client", "server"] = "client"
+    event: str
+    epoch: int | None = None
+    utterance_id: str | None = None
+    message: str = ""
+    data: dict[str, Any] = Field(default_factory=dict)
+
+
+class ClientTelemetryMessage(BaseModel):
+    type: Literal["telemetry"] = "telemetry"
+    entries: list[TelemetryEntry] = Field(default_factory=list)
 
 
 class ControlMessage(BaseModel):
@@ -322,7 +384,9 @@ ClientMessage = Annotated[
     | SetRouteMessage
     | PttMessage
     | MicAudioMessage
-    | PlaybackMessage,
+    | PlaybackMessage
+    | GpsFixMessage
+    | ClientTelemetryMessage,
     Field(discriminator="type"),
 ]
 
