@@ -1074,3 +1074,161 @@ def test_http_telemetry_endpoints_json_beacon_text_and_token_auth(
     manifest_data = manifest_resp.json()
     assert manifest_data["display"] == "standalone"
     assert manifest_data["theme_color"] == "#0b111d"
+
+
+# =============================================================================
+# 8. Optional APP_ACCESS_PASSWORD Gate, /walk & /dev Routes, and WS 4401 Check
+# =============================================================================
+
+
+def test_app_access_password_gate_routes_cookie_auth_and_ws_rejection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+    import hmac
+
+    from starlette.websockets import WebSocketDisconnect
+
+    isolated_store = FirestoreStore(use_firestore=False)
+    monkeypatch.setattr(main_module, "state_store", isolated_store)
+    monkeypatch.delenv("APP_ACCESS_PASSWORD", raising=False)
+    monkeypatch.delenv("TELEMETRY_API_TOKEN", raising=False)
+
+    client = TestClient(main_module.app)
+
+    # 1. When APP_ACCESS_PASSWORD is unset, /, /walk, /dev, /api/config, and /api/sessions are 100% open
+    for path in ("/", "/walk", "/dev"):
+        resp = client.get(path)
+        assert resp.status_code == 200
+        assert "btnMobileStartStop" in resp.text
+        assert "btnDownloadSessionJson" in resp.text
+
+    assert client.get("/api/config").status_code == 200
+    assert client.get("/api/sessions").status_code == 200
+
+    # 2. Enable APP_ACCESS_PASSWORD
+    secret_pw = "MyStreetWalk!2026"
+    monkeypatch.setenv("APP_ACCESS_PASSWORD", secret_pw)
+    monkeypatch.setenv("TELEMETRY_API_TOKEN", "ALT_TELEM_TOKEN")
+
+    # /health and /static/* remain ALWAYS open & leak zero secrets
+    health_resp = client.get("/health")
+    assert health_resp.status_code == 200
+    assert set(health_resp.json().keys()) == {"status", "model_default"}
+    assert secret_pw not in health_resp.text
+    assert client.get("/static/manifest.json").status_code == 200
+    assert client.get("/static/styles.css").status_code == 200
+
+    # /, /walk, /dev return the dark mobile unlock HTML page when unauthorized (and never leak password)
+    for path in ("/", "/walk", "/dev"):
+        resp = client.get(path)
+        assert resp.status_code == 200
+        assert "unlockForm" in resp.text
+        assert "/api/auth/login" in resp.text
+        assert secret_pw not in resp.text
+
+    # API endpoints return 401 when unauthorized
+    assert client.get("/api/config").status_code == 401
+    assert client.post("/api/telemetry", json={"session_id": "s1", "entries": []}).status_code == 401
+    assert client.get("/api/sessions").status_code == 401
+    assert client.get("/api/sessions/s1/telemetry?format=json").status_code == 401
+
+    # WS /ws rejects unauthorized clients before accepting (closes with code 4401)
+    with pytest.raises(WebSocketDisconnect) as ws_exc:
+        with client.websocket_connect("/ws"):
+            pass
+    assert ws_exc.value.code == 4401
+
+    # TELEMETRY_API_TOKEN still authorizes /api/sessions* (not /api/config)
+    assert client.get("/api/sessions?token=ALT_TELEM_TOKEN").status_code == 200
+    assert (
+        client.get("/api/sessions/s1/telemetry?format=json&token=ALT_TELEM_TOKEN").status_code
+        == 200
+    )
+    assert client.get("/api/config?token=ALT_TELEM_TOKEN").status_code == 401
+
+    # X-Access-Password header authorizes API & page endpoints directly
+    assert client.get("/api/config", headers={"X-Access-Password": secret_pw}).status_code == 200
+    assert (
+        "btnMobileStartStop"
+        in client.get("/walk", headers={"X-Access-Password": secret_pw}).text
+    )
+
+    # POST /api/auth/login rejects wrong password with 401
+    bad_login = client.post("/api/auth/login", json={"password": "wrong"})
+    assert bad_login.status_code == 401
+
+    # POST /api/auth/login with JSON password sets deterministic HMAC-SHA256 HttpOnly cookie
+    expected_token = hmac.new(
+        secret_pw.encode("utf-8"), b"walk-auth-v1", hashlib.sha256
+    ).hexdigest()
+    ok_login = client.post(
+        "/api/auth/login",
+        json={"password": secret_pw},
+        headers={"X-Forwarded-Proto": "https"},
+    )
+    assert ok_login.status_code == 200
+    assert ok_login.json() == {"status": "ok"}
+    set_cookie_hdr = ok_login.headers.get("set-cookie", "")
+    assert f"walk_auth={expected_token}" in set_cookie_hdr
+    assert "HttpOnly" in set_cookie_hdr
+    assert "SameSite=lax" in set_cookie_hdr.lower().replace("samesite=lax", "SameSite=lax")
+    assert "Max-Age=2592000" in set_cookie_hdr
+    assert "Secure" in set_cookie_hdr
+
+    # Authorized cookie unlocks /, /walk, /dev, /api/config, /api/telemetry, /api/sessions, and WS /ws
+    authed_client = TestClient(main_module.app, cookies={"walk_auth": expected_token})
+    for path in ("/", "/walk", "/dev"):
+        resp = authed_client.get(path)
+        assert resp.status_code == 200
+        assert "btnMobileStartStop" in resp.text
+
+    cfg_resp = authed_client.get("/api/config")
+    assert cfg_resp.status_code == 200
+    assert secret_pw not in cfg_resp.text
+    assert "ALT_TELEM_TOKEN" not in cfg_resp.text
+
+    telem_post = authed_client.post(
+        "/api/telemetry",
+        json={
+            "session_id": "sess_auth_1",
+            "entries": [
+                {
+                    "ts_ms": 1733452000000,
+                    "source": "client",
+                    "event": "mobile_start_walk",
+                    "message": "Started walk",
+                }
+            ],
+        },
+    )
+    assert telem_post.status_code == 200
+    assert telem_post.json() == {"status": "ok", "accepted": 1}
+    assert authed_client.get("/api/sessions").status_code == 200
+    assert (
+        authed_client.get("/api/sessions/sess_auth_1/telemetry?format=json").status_code
+        == 200
+    )
+
+    # Authorized WebSocket connects cleanly
+    with client.websocket_connect("/ws", headers={"Cookie": f"walk_auth={expected_token}"}) as ws:
+        # Sending an invalid message proves handshake accepted and WS loop is live
+        ws.send_json({"type": "not_a_real_msg"})
+        err_ev = ws.receive_json()
+        assert err_ev["type"] == "error"
+        assert err_ev["code"] == "invalid_message"
+
+    # Form-encoded POST /api/auth/login also works
+    form_client = TestClient(main_module.app)
+    form_login = form_client.post(
+        "/api/auth/login",
+        content=f"password={secret_pw}",
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    assert form_login.status_code == 200
+    assert form_login.cookies.get("walk_auth") == expected_token
+
+    # POST /api/auth/logout clears the cookie and locks the client back out
+    logout_resp = form_client.post("/api/auth/logout")
+    assert logout_resp.status_code == 200
+    assert form_client.get("/api/config").status_code == 401

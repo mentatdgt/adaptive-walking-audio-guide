@@ -118,10 +118,16 @@
             Chinatown Simulator
           </button>
         </div>
-        <button id="btnPocketMode" class="btn-pocket-toggle" type="button" title="Enter ultra-dark AMOLED Pocket Mode with screen wake lock">
-          <span class="pocket-icon" aria-hidden="true">&#9790;</span>
-          <span>Pocket Mode</span>
-        </button>
+        <div class="source-bar-actions">
+          <button id="btnMobileView" class="btn-pocket-toggle" type="button" title="Switch to 1-button Mobile Walk View">
+            <span class="pocket-icon" aria-hidden="true">&#9788;</span>
+            <span>Mobile View</span>
+          </button>
+          <button id="btnPocketMode" class="btn-pocket-toggle" type="button" title="Enter ultra-dark AMOLED Pocket Mode with screen wake lock">
+            <span class="pocket-icon" aria-hidden="true">&#9790;</span>
+            <span>Pocket Mode</span>
+          </button>
+        </div>
       </div>
 
       <div class="controls-bar">
@@ -223,6 +229,60 @@
     </section>
   </main>
 
+  <!-- Mobile-First 1-Button Walk View (auto-active <= 768px, optional on desktop) -->
+  <section id="mobileWalkView" class="mobile-walk-view" aria-label="Mobile Walk View" hidden>
+    <div class="mobile-walk-inner">
+      <div class="mobile-walk-top">
+        <div class="mobile-brand-row">
+          <span class="mobile-brand-title">Adaptive Walk Guide</span>
+          <span class="mobile-gps-badge" id="mobileGpsBadge">GPS Ready</span>
+        </div>
+        <div class="mobile-status-row">
+          <div class="mobile-status-pill status-companion" id="mobileStatusPill">
+            <span class="mobile-status-dot" id="mobileStatusDot"></span>
+            <span id="mobileStatusLabel">READY</span>
+          </div>
+          <span class="mobile-wake-pill" id="mobileWakePill">Wake Lock: OFF</span>
+        </div>
+        <div class="mobile-location-label" id="mobileLocationLabel">Live GPS · Ready to walk anywhere</div>
+      </div>
+
+      <div class="mobile-cta-wrap">
+        <button id="btnMobileStartStop" class="mobile-start-stop-btn state-idle" type="button">
+          <span class="mobile-cta-title" id="mobileStartStopTitle">START WALK</span>
+          <span class="mobile-cta-sub" id="mobileStartStopSub">Live GPS · Hands-Free Voice</span>
+        </button>
+      </div>
+
+      <div class="mobile-caption-card" aria-live="polite">
+        <div class="mobile-caption-speaker" id="mobileCaptionSpeaker">GUIDE</div>
+        <div class="mobile-caption-text" id="mobileCaptionText">Tap START WALK, put your phone in your pocket, and speak naturally anytime.</div>
+      </div>
+
+      <div class="mobile-bottom-pills">
+        <button id="btnMobileDimScreen" class="mobile-secondary-pill" type="button">
+          <span aria-hidden="true">&#9790;</span>
+          <span>Dim Screen</span>
+        </button>
+        <button id="btnMobileOpenDashboard" class="mobile-secondary-pill" type="button">
+          <span aria-hidden="true">&#9776;</span>
+          <span>Dashboard &amp; Logs</span>
+        </button>
+      </div>
+    </div>
+  </section>
+
+  <!-- Full AMOLED Blackout Overlay for Pocket Carrying (Tap Anywhere to Wake) -->
+  <div id="mobileDimOverlay" class="mobile-dim-overlay" role="button" tabindex="0" aria-label="Screen dimmed for pocket carrying. Tap anywhere to wake." hidden>
+    <div class="mobile-dim-inner">
+      <div class="mobile-dim-status">
+        <span class="mobile-dim-dot" id="mobileDimDot"></span>
+        <span id="mobileDimStatusText">WALKING</span>
+      </div>
+      <div class="mobile-dim-hint">Tap anywhere to wake screen</div>
+    </div>
+  </div>
+
   <!-- Ultra-Dark AMOLED Pocket Mode Full-Screen Overlay -->
   <div id="pocketOverlay" class="pocket-overlay" role="dialog" aria-modal="true" aria-label="Pocket Mode" hidden>
     <div class="pocket-inner">
@@ -273,9 +333,14 @@
         <div class="session-detail-pane">
           <div class="session-detail-header">
             <span id="sessionDetailTitle" class="session-detail-title">Select a session to inspect telemetry</span>
-            <button id="btnCopySessionLog" class="btn-modal-action" type="button" disabled>
-              <span id="btnCopySessionLogLabel">Copy Log</span>
-            </button>
+            <div class="session-detail-actions">
+              <button id="btnDownloadSessionJson" class="btn-modal-action" type="button" disabled>
+                <span id="btnDownloadSessionJsonLabel">Download JSON</span>
+              </button>
+              <button id="btnCopySessionLog" class="btn-modal-action" type="button" disabled>
+                <span id="btnCopySessionLogLabel">Copy Log</span>
+              </button>
+            </div>
           </div>
           <pre id="sessionLogContent" class="session-log-content">Click a saved walk on the left to load its chronological telemetry log.</pre>
         </div>

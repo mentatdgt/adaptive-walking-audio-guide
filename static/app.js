@@ -50,6 +50,7 @@
 
   const btnSourceLiveGps = document.getElementById("btnSourceLiveGps");
   const btnSourceSimulator = document.getElementById("btnSourceSimulator");
+  const btnMobileView = document.getElementById("btnMobileView");
   const btnPocketMode = document.getElementById("btnPocketMode");
   const btnPlay = document.getElementById("btnPlay");
   const btnPlaySub = document.getElementById("btnPlaySub");
@@ -62,6 +63,23 @@
   const btnCopyLog = document.getElementById("btnCopyLog");
   const btnCopyLogLabel = document.getElementById("btnCopyLogLabel");
   const btnClearLog = document.getElementById("btnClearLog");
+
+  // Mobile Walk View & Dim Overlay DOM Elements
+  const mobileWalkView = document.getElementById("mobileWalkView");
+  const mobileGpsBadge = document.getElementById("mobileGpsBadge");
+  const mobileStatusPill = document.getElementById("mobileStatusPill");
+  const mobileStatusLabel = document.getElementById("mobileStatusLabel");
+  const mobileWakePill = document.getElementById("mobileWakePill");
+  const mobileLocationLabel = document.getElementById("mobileLocationLabel");
+  const btnMobileStartStop = document.getElementById("btnMobileStartStop");
+  const mobileStartStopTitle = document.getElementById("mobileStartStopTitle");
+  const mobileStartStopSub = document.getElementById("mobileStartStopSub");
+  const mobileCaptionSpeaker = document.getElementById("mobileCaptionSpeaker");
+  const mobileCaptionText = document.getElementById("mobileCaptionText");
+  const btnMobileDimScreen = document.getElementById("btnMobileDimScreen");
+  const btnMobileOpenDashboard = document.getElementById("btnMobileOpenDashboard");
+  const mobileDimOverlay = document.getElementById("mobileDimOverlay");
+  const mobileDimStatusText = document.getElementById("mobileDimStatusText");
 
   // Pocket Mode DOM Elements
   const pocketOverlay = document.getElementById("pocketOverlay");
@@ -82,6 +100,8 @@
   const btnCloseSessions = document.getElementById("btnCloseSessions");
   const sessionsList = document.getElementById("sessionsList");
   const sessionDetailTitle = document.getElementById("sessionDetailTitle");
+  const btnDownloadSessionJson = document.getElementById("btnDownloadSessionJson");
+  const btnDownloadSessionJsonLabel = document.getElementById("btnDownloadSessionJsonLabel");
   const btnCopySessionLog = document.getElementById("btnCopySessionLog");
   const btnCopySessionLogLabel = document.getElementById("btnCopySessionLogLabel");
   const sessionLogContent = document.getElementById("sessionLogContent");
@@ -122,7 +142,10 @@
   let compassHandler = null;
   let compassEventName = null;
 
-  // Pocket Mode & Screen Wake Lock State
+  // Pocket Mode, Mobile Walk View & Screen Wake Lock State
+  let mobileViewActive = false;
+  let mobileDimActive = false;
+  let mobileWalkStarting = false;
   let pocketModeActive = false;
   let wakeLockSentinel = null;
 
@@ -137,6 +160,7 @@
   let selectedPastSessionId = null;
   let selectedPastSessionLogText = "";
   let copySessionLogResetTimer = null;
+  let downloadJsonResetTimer = null;
 
   let playbackCtx = null;
   let masterGain = null;
@@ -310,14 +334,43 @@
     "mode-navigation",
   ];
 
+  function isWalkActive() {
+    return Boolean(
+      mobileWalkStarting ||
+        sessionStarted ||
+        (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING))
+    );
+  }
+
   function syncPocketCaption(speaker, text) {
-    if (!pocketCaptionText || !pocketCaptionSpeaker) return;
-    pocketCaptionSpeaker.textContent = speaker === "user" ? "YOU" : "GUIDE";
-    pocketCaptionSpeaker.classList.toggle("speaker-user", speaker === "user");
-    pocketCaptionText.textContent = text || "";
+    const label = speaker === "user" ? "YOU" : "GUIDE";
+    const isUser = speaker === "user";
+    if (pocketCaptionText && pocketCaptionSpeaker) {
+      pocketCaptionSpeaker.textContent = label;
+      pocketCaptionSpeaker.classList.toggle("speaker-user", isUser);
+      pocketCaptionText.textContent = text || "";
+    }
+    if (mobileCaptionText && mobileCaptionSpeaker) {
+      mobileCaptionSpeaker.textContent = label;
+      mobileCaptionSpeaker.classList.toggle("speaker-user", isUser);
+      mobileCaptionText.textContent = text || "";
+    }
   }
 
   function syncPocketModeUI() {
+    const walkActive = isWalkActive();
+    let statusClass = "status-companion";
+    let statusLabel = walkActive ? (companionActivity || "COMPANION") : "READY";
+    if (currentMode === "NAVIGATION") {
+      statusClass = "status-navigation";
+      statusLabel = "NAVIGATION";
+    } else if (walkActive) {
+      if (statusLabel === "LISTENING") statusClass = "status-listening";
+      else if (statusLabel === "SEARCHING") statusClass = "status-searching";
+      else if (statusLabel === "SPEAKING") statusClass = "status-speaking";
+      else statusClass = "status-companion";
+    }
+
     if (pocketStatusPill && pocketStatusLabel) {
       pocketStatusPill.classList.remove(
         "status-companion",
@@ -326,23 +379,63 @@
         "status-speaking",
         "status-navigation"
       );
-      if (currentMode === "NAVIGATION") {
-        pocketStatusPill.classList.add("status-navigation");
-        pocketStatusLabel.textContent = "NAVIGATION";
-      } else {
-        const act = companionActivity || "COMPANION";
-        pocketStatusLabel.textContent = act;
-        if (act === "LISTENING") pocketStatusPill.classList.add("status-listening");
-        else if (act === "SEARCHING") pocketStatusPill.classList.add("status-searching");
-        else if (act === "SPEAKING") pocketStatusPill.classList.add("status-speaking");
-        else pocketStatusPill.classList.add("status-companion");
-      }
+      pocketStatusPill.classList.add(statusClass);
+      pocketStatusLabel.textContent =
+        currentMode === "NAVIGATION" ? "NAVIGATION" : (companionActivity || "COMPANION");
     }
+    if (mobileStatusPill && mobileStatusLabel) {
+      mobileStatusPill.classList.remove(
+        "status-companion",
+        "status-listening",
+        "status-searching",
+        "status-speaking",
+        "status-navigation"
+      );
+      mobileStatusPill.classList.add(statusClass);
+      mobileStatusLabel.textContent = statusLabel;
+    }
+
+    const locText = contextLocation ? contextLocation.textContent : "";
+    const gpsText = gpsReadout ? gpsReadout.textContent : "";
     if (pocketGpsLine) {
-      const locText = contextLocation ? contextLocation.textContent : "";
-      const gpsText = gpsReadout ? gpsReadout.textContent : "";
       pocketGpsLine.textContent = locText && gpsText ? `${locText} · ${gpsText}` : (locText || gpsText || "Live GPS");
     }
+    if (mobileLocationLabel) {
+      mobileLocationLabel.textContent = locText || "Live GPS · Ready to walk anywhere";
+    }
+
+    let gpsBadgeText = "GPS Ready";
+    if (selectedSource === "simulator") {
+      gpsBadgeText = "Simulator";
+    } else if (lastGpsAccuracyM != null) {
+      gpsBadgeText = `GPS ±${Math.round(lastGpsAccuracyM)}m`;
+    } else if (gpsWatchId !== null || mobileWalkStarting) {
+      gpsBadgeText = "GPS Acquiring...";
+    }
+    if (mobileGpsBadge) {
+      mobileGpsBadge.textContent = gpsBadgeText;
+    }
+
+    if (btnMobileStartStop && mobileStartStopTitle && mobileStartStopSub) {
+      btnMobileStartStop.classList.toggle("state-active", walkActive);
+      btnMobileStartStop.classList.toggle("state-idle", !walkActive);
+      if (walkActive) {
+        mobileStartStopTitle.textContent = "STOP WALK";
+        mobileStartStopSub.textContent = mobileWalkStarting
+          ? "Acquiring mic, GPS & guide..."
+          : "End walk & save telemetry";
+      } else {
+        mobileStartStopTitle.textContent = "START WALK";
+        mobileStartStopSub.textContent = "Live GPS · Hands-Free Voice";
+      }
+    }
+
+    if (mobileDimStatusText) {
+      mobileDimStatusText.textContent = walkActive
+        ? `${statusLabel} · ${gpsBadgeText}`
+        : `IDLE · ${gpsBadgeText}`;
+    }
+
     if (btnPocketPauseMute && pocketPauseMuteTitle && pocketPauseMuteSub) {
       const isPausedOrMuted = currentSimState === "paused" || !handsFreeEnabled;
       btnPocketPauseMute.classList.toggle("pocket-muted", isPausedOrMuted);
@@ -1851,12 +1944,22 @@
     if (fromUser && changed) {
       resetLiveGpsState();
       if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+        const oldWs = ws;
         flushTelemetryOverWs();
         stopLocalAudioPlayback(null);
+        stopTelemetryFlushTimer();
+        ws = null;
+        wsConnected = false;
         sessionStarted = false;
         currentSimState = "idle";
+        setConnectionStatus("DISCONNECTED");
+        btnNav.disabled = true;
+        btnPtt.disabled = true;
+        btnReset.disabled = true;
+        btnPause.disabled = true;
+        updateMicStatusUI();
         try {
-          ws.close();
+          oldWs.close();
         } catch (_) {}
       }
     }
@@ -1938,12 +2041,15 @@
   }
 
   // =========================================================================
-  // Pocket Mode + Screen Wake Lock
+  // Pocket Mode, Mobile Walk View & Screen Wake Lock
   // =========================================================================
 
   function setWakeLockLabel(text) {
     if (pocketWakeStatus) {
       pocketWakeStatus.textContent = text;
+    }
+    if (mobileWakePill) {
+      mobileWakePill.textContent = text;
     }
   }
 
@@ -1963,7 +2069,7 @@
       setWakeLockLabel("Wake Lock: ON");
       wakeLockSentinel.addEventListener("release", () => {
         wakeLockSentinel = null;
-        if (pocketModeActive) {
+        if (pocketModeActive || mobileDimActive || (mobileViewActive && isWalkActive())) {
           setWakeLockLabel("Wake Lock: Released");
         }
       });
@@ -2002,8 +2108,171 @@
     logEvent("Exited Pocket Mode", { event: "pocket_mode", data: { active: false } });
   }
 
+  function enterMobileDimScreen() {
+    if (!mobileDimOverlay) return;
+    mobileDimActive = true;
+    mobileDimOverlay.hidden = false;
+    acquireWakeLock();
+    syncPocketModeUI();
+    logEvent("Screen dimmed for pocket carrying", { event: "mobile_dim", data: { active: true } });
+  }
+
+  function exitMobileDimScreen(logChange = true) {
+    if (!mobileDimOverlay || !mobileDimActive) return;
+    mobileDimActive = false;
+    mobileDimOverlay.hidden = true;
+    if (logChange) {
+      logEvent("Screen woken from pocket dim", { event: "mobile_dim", data: { active: false } });
+    }
+  }
+
+  function setMobileWalkViewActive(active, fromUser = false) {
+    mobileViewActive = Boolean(active);
+    document.body.classList.toggle("mobile-walk-active", mobileViewActive);
+    if (mobileWalkView) {
+      mobileWalkView.hidden = !mobileViewActive;
+    }
+    if (!mobileViewActive) {
+      exitMobileDimScreen(false);
+      // Re-measure map/canvas after unhiding split-screen dashboard
+      requestAnimationFrame(() => {
+        if (gMapsReady && gMap && window.google && window.google.maps && window.google.maps.event) {
+          google.maps.event.trigger(gMap, "resize");
+          if (latestFix) {
+            gMap.panTo({ lat: latestFix.lat, lng: latestFix.lon });
+          } else if (selectedSource === "simulator") {
+            gMap.panTo(CHINATOWN_CENTER);
+          }
+        } else {
+          renderFallbackMap();
+        }
+      });
+    }
+    syncPocketModeUI();
+    if (fromUser) {
+      logEvent(
+        mobileViewActive ? "Switched to Mobile Walk View" : "Switched to Dashboard & Logs",
+        { event: "view_mode_changed", data: { mobile_view: mobileViewActive } }
+      );
+    }
+  }
+
+  async function handleMobileStartStopClick() {
+    if (isWalkActive()) {
+      // STOP WALK: clean shutdown, telemetry flush over WS + beacon, release Wake Lock & reset
+      mobileWalkStarting = false;
+      exitMobileDimScreen(false);
+      resetLiveGpsState();
+      stopLocalAudioPlayback(null);
+      clearBargeInBlockTimer();
+      await releaseWakeLock();
+
+      logEvent("STOP WALK pressed -> flushing telemetry and closing session", {
+        event: "mobile_stop_walk",
+      });
+      flushTelemetryOverWs();
+
+      const activeWs = ws;
+      ws = null;
+      stopTelemetryFlushTimer();
+      wsConnected = false;
+      btnNav.disabled = true;
+      btnPtt.disabled = true;
+      btnReset.disabled = true;
+      btnPause.disabled = true;
+      setConnectionStatus("DISCONNECTED");
+      if (activeWs && (activeWs.readyState === WebSocket.OPEN || activeWs.readyState === WebSocket.CONNECTING)) {
+        try {
+          activeWs.close();
+        } catch (_) {}
+      }
+      flushTelemetryViaBeacon();
+      updateMicStatusUI();
+
+      sessionStarted = false;
+      currentSimState = "idle";
+      activePoiId = null;
+      walkedTrailCoords = [];
+      latestFix = null;
+      latestCandidates = [];
+      handsFreeUserSpeaking = false;
+      vadHitWindow.length = 0;
+      vadFrameBuf.length = 0;
+      speechSilenceAccumMs = 0;
+      bargeInBlockedEpoch = -1;
+      gpsReadout.textContent =
+        selectedSource === "live_gps" ? "GPS idle · Tap Play Walk" : "Heading --° · -- m/s";
+      if (contextLocation) {
+        contextLocation.textContent =
+          selectedSource === "live_gps"
+            ? "Live GPS · Ready to walk anywhere"
+            : "Pagoda Street · Chinatown, Singapore";
+      }
+      modelCaptionText.textContent = 'Walk stopped & saved. Tap "START WALK" to begin a new walk.';
+      syncPocketCaption("model", modelCaptionText.textContent);
+      updateMapCandidates([]);
+      if (gMapsReady) {
+        if (gWalkedTrailLine) gWalkedTrailLine.setPath([]);
+        if (gWedgePolygon) gWedgePolygon.setPath([]);
+      } else {
+        renderFallbackMap();
+      }
+      companionActivity = "COMPANION";
+      companionDetail = selectedSource === "live_gps" ? "Live GPS · Ready" : "Chinatown, Singapore · Ready";
+      renderHeaderState();
+      updateStepUI(0, "idle");
+      syncPocketModeUI();
+      return;
+    }
+
+    // START WALK: single-gesture Live GPS + Mic + Compass + Wake Lock + Web Audio + WS
+    mobileWalkStarting = true;
+    if (selectedSource !== "live_gps") {
+      setSelectedSource("live_gps", false);
+    }
+    if (!handsFreeEnabled) {
+      handsFreeEnabled = true;
+      if (btnHandsFree) {
+        btnHandsFree.classList.add("handsfree-on");
+        btnHandsFree.querySelector(".btn-title").textContent = "Hands-Free Voice: ON";
+        btnHandsFree.querySelector(".btn-sub").textContent = "Speak naturally anytime to barge in & ask Q&A";
+      }
+    }
+    syncPocketCaption("model", "Acquiring mic, Live GPS & audio guide...");
+    syncPocketModeUI();
+
+    // Trigger gesture-sensitive APIs synchronously within the tap handler
+    const playbackPromise = ensurePlaybackContext();
+    const compassPromise = requestCompassPermissionIfNeeded();
+    const wakeLockPromise = acquireWakeLock();
+    const micPromise = initMicrophoneUpfront();
+
+    await Promise.all([playbackPromise, compassPromise, wakeLockPromise, micPromise]);
+    if (micCtx && micCtx.state === "suspended") {
+      await micCtx.resume().catch(() => {});
+    }
+
+    // Abort cleanly if user tapped STOP WALK while permission prompts were open
+    if (!mobileWalkStarting) {
+      await releaseWakeLock();
+      syncPocketModeUI();
+      return;
+    }
+
+    mobileWalkStarting = false;
+    logEvent("START WALK tapped -> starting Live GPS walk session", {
+      event: "mobile_start_walk",
+      data: { source: selectedSource },
+    });
+    connectWebSocketAndPlay();
+    syncPocketModeUI();
+  }
+
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible" && pocketModeActive) {
+    if (
+      document.visibilityState === "visible" &&
+      (pocketModeActive || mobileDimActive || (mobileViewActive && isWalkActive()))
+    ) {
       acquireWakeLock();
     }
   });
@@ -2040,6 +2309,7 @@
     selectedPastSessionId = session.session_id;
     selectedPastSessionLogText = "";
     if (btnCopySessionLog) btnCopySessionLog.disabled = true;
+    if (btnDownloadSessionJson) btnDownloadSessionJson.disabled = false;
     if (sessionDetailTitle) {
       const src = session.source === "live_gps" ? "Live GPS" : "Simulator";
       sessionDetailTitle.textContent = `${src} · ${formatSessionTimestamp(session.started_at || session.updated_at)} · ${session.session_id.slice(0, 12)}`;
@@ -2071,6 +2341,52 @@
     } catch (err) {
       if (sessionLogContent) {
         sessionLogContent.textContent = `Failed to load telemetry: ${err.message || err}`;
+      }
+    }
+  }
+
+  async function downloadSelectedSessionJson() {
+    if (!selectedPastSessionId) return;
+    const sid = selectedPastSessionId;
+    if (btnDownloadSessionJsonLabel) {
+      btnDownloadSessionJsonLabel.textContent = "Downloading...";
+    }
+    try {
+      const resp = await fetch(
+        `/api/sessions/${encodeURIComponent(sid)}/telemetry?format=json`
+      );
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const jsonData = await resp.json();
+      const pretty = JSON.stringify(jsonData, null, 2);
+      const blob = new Blob([pretty], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${sid}_telemetry.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+
+      if (btnDownloadSessionJson && btnDownloadSessionJsonLabel) {
+        btnDownloadSessionJson.classList.add("copied");
+        btnDownloadSessionJsonLabel.textContent = "Downloaded ✓";
+        if (downloadJsonResetTimer) clearTimeout(downloadJsonResetTimer);
+        downloadJsonResetTimer = setTimeout(() => {
+          btnDownloadSessionJson.classList.remove("copied");
+          btnDownloadSessionJsonLabel.textContent = "Download JSON";
+          downloadJsonResetTimer = null;
+        }, 1500);
+      }
+    } catch (err) {
+      logEvent(`Failed to download JSON telemetry: ${err.message || err}`);
+      if (btnDownloadSessionJsonLabel) {
+        btnDownloadSessionJsonLabel.textContent = "Download failed";
+        if (downloadJsonResetTimer) clearTimeout(downloadJsonResetTimer);
+        downloadJsonResetTimer = setTimeout(() => {
+          btnDownloadSessionJsonLabel.textContent = "Download JSON";
+          downloadJsonResetTimer = null;
+        }, 1800);
       }
     }
   }
@@ -2191,9 +2507,11 @@
     setConnectionStatus("CONNECTING");
     logEvent(`Connecting to ${wsUrl} (source=${selectedSource})`);
 
-    ws = new WebSocket(wsUrl);
+    const socket = new WebSocket(wsUrl);
+    ws = socket;
 
-    ws.onopen = () => {
+    socket.onopen = () => {
+      if (ws !== socket) return;
       wsConnected = true;
       currentEpoch = 0;
       bargeInBlockedEpoch = -1;
@@ -2218,7 +2536,8 @@
       }
     };
 
-    ws.onmessage = (evt) => {
+    socket.onmessage = (evt) => {
+      if (ws !== socket) return;
       let msg;
       try {
         msg = JSON.parse(evt.data);
@@ -2229,12 +2548,15 @@
       handleServerMessage(msg);
     };
 
-    ws.onerror = () => {
+    socket.onerror = () => {
+      if (ws !== socket) return;
       setConnectionStatus("WS ERROR", "pill-error");
       logEvent("WebSocket error", { event: "ws_error" });
     };
 
-    ws.onclose = () => {
+    socket.onclose = (evt) => {
+      if (ws !== socket) return;
+      ws = null;
       stopLocalAudioPlayback(null);
       stopLiveGpsWatch();
       stopTelemetryFlushTimer();
@@ -2259,7 +2581,12 @@
       btnReset.disabled = true;
       btnPause.disabled = true;
       updateMicStatusUI();
-      logEvent("WebSocket closed -> flushed playback & reset epoch=0", { event: "ws_close" });
+      syncPocketModeUI();
+      const closeCode = evt && typeof evt.code === "number" ? evt.code : 0;
+      logEvent(
+        `WebSocket closed (code=${closeCode}) -> flushed playback & reset epoch=0`,
+        { event: "ws_close", data: { code: closeCode } }
+      );
       flushTelemetryViaBeacon();
     };
   }
@@ -2435,6 +2762,28 @@
   }
   if (btnSourceSimulator) {
     btnSourceSimulator.addEventListener("click", () => setSelectedSource("simulator", true));
+  }
+
+  if (btnMobileView) {
+    btnMobileView.addEventListener("click", () => setMobileWalkViewActive(true, true));
+  }
+  if (btnMobileOpenDashboard) {
+    btnMobileOpenDashboard.addEventListener("click", () => setMobileWalkViewActive(false, true));
+  }
+  if (btnMobileStartStop) {
+    btnMobileStartStop.addEventListener("click", () => handleMobileStartStopClick());
+  }
+  if (btnMobileDimScreen) {
+    btnMobileDimScreen.addEventListener("click", () => enterMobileDimScreen());
+  }
+  if (mobileDimOverlay) {
+    mobileDimOverlay.addEventListener("click", () => exitMobileDimScreen(true));
+    mobileDimOverlay.addEventListener("keydown", (evt) => {
+      if (evt.key === "Enter" || evt.key === " " || evt.key === "Escape") {
+        evt.preventDefault();
+        exitMobileDimScreen(true);
+      }
+    });
   }
 
   if (btnPocketMode) {
@@ -2654,6 +3003,9 @@
       }
     });
   }
+  if (btnDownloadSessionJson) {
+    btnDownloadSessionJson.addEventListener("click", () => downloadSelectedSessionJson());
+  }
   if (btnCopySessionLog) {
     btnCopySessionLog.addEventListener("click", () => {
       if (!selectedPastSessionLogText) return;
@@ -2731,7 +3083,26 @@
   window.addEventListener("pagehide", flushTelemetryViaBeacon);
   window.addEventListener("beforeunload", flushTelemetryViaBeacon);
 
-  // Apply default Live GPS mode UI state, then initialize public config + Google Maps
+  function resolveInitialViewMode() {
+    const pathname = (window.location.pathname || "/").replace(/\/+$/, "") || "/";
+    const params = new URLSearchParams(window.location.search || "");
+    const viewParam = (params.get("view") || "").trim().toLowerCase();
+
+    if (pathname === "/walk" || viewParam === "mobile") {
+      return "mobile";
+    }
+    if (pathname === "/dev" || viewParam === "dev") {
+      return "dev";
+    }
+    const isMobileViewport = Boolean(
+      window.matchMedia && window.matchMedia("(max-width: 768px)").matches
+    );
+    return isMobileViewport ? "mobile" : "dev";
+  }
+
+  // Apply default Live GPS mode UI state + route initial view (/walk, /dev, ?view=, or <=768px)
   setSelectedSource(selectedSource, false);
+  const initialViewMode = resolveInitialViewMode();
+  setMobileWalkViewActive(initialViewMode === "mobile", false);
   bootstrapConfigAndMap();
 })();
