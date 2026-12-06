@@ -482,9 +482,11 @@ def test_walk_session_live_gps_mode_filtering_wedge_distance_and_dynamic_context
 
                 assert session._live_gps_step == 1
                 assert session.checkpoint.distance_m == 0.0
-                assert len(spy_places.calls) == 1
-                assert spy_places.calls[0]["included_types"] == PLACES_LIVE_INCLUDED_TYPES
-                assert "place_of_worship" not in spy_places.calls[0]["included_types"]
+                # SpyPlacesClient returns 1 POI (< 2), so live_gps runs 80m + 200m quiet-street fallback
+                assert [c["radius_m"] for c in spy_places.calls] == [80.0, 200.0]
+                for call in spy_places.calls:
+                    assert call["included_types"] == PLACES_LIVE_INCLUDED_TYPES
+                    assert "place_of_worship" not in call["included_types"]
 
                 pos_events = [e for e in emitted if isinstance(e, PositionEvent)]
                 assert len(pos_events) == 1
@@ -537,7 +539,7 @@ def test_walk_session_live_gps_mode_filtering_wedge_distance_and_dynamic_context
 
                 assert session._live_gps_step == 2
                 assert 48.0 <= session.checkpoint.distance_m <= 56.0
-                assert len(spy_places.calls) == 2
+                assert [c["radius_m"] for c in spy_places.calls] == [80.0, 200.0, 80.0, 200.0]
                 assert "poi_tokyo_coffee" in session.checkpoint.mentioned_poi_ids
                 assert any(
                     isinstance(e, NarrationStartEvent) and e.poi_id == "poi_tokyo_coffee"

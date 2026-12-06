@@ -108,6 +108,7 @@ PHASE1_CHINATOWN_INTRO_PROMPT = (
 PHASE1_FORCE_NAV_CUE = "Crossing ahead at Sago Street. Pause and check for turning traffic."
 NAV_SAFETY_TIMEOUT_S = 12.0
 LIVE_GPS_MAX_ACCURACY_M = 35.0
+LIVE_GPS_FALLBACK_PLACES_RADIUS_M = 200.0
 TELEMETRY_FLUSH_BATCH_SIZE = 30
 TELEMETRY_FLUSH_INTERVAL_S = 10.0
 _RAW_AUDIO_KEYS = frozenset({"pcm_b64", "pcm_bytes", "audio", "raw_pcm"})
@@ -1394,19 +1395,48 @@ class WalkSession:
         lat: float,
         lon: float,
     ) -> tuple[PlacesStatus, int, list[POI]]:
-        """Invoke PlacesClient with worldwide types in live_gps mode and locked types in simulator mode."""
+        """Invoke PlacesClient with worldwide types in live_gps mode and locked types in simulator mode.
+
+        In `live_gps` mode only, if the initial 80m query returns fewer than 2 POIs, performs one
+        wider 200m fallback query and returns whichever result contains more POIs.
+        """
         if self.checkpoint.source == PositionSource.live_gps:
             params = inspect.signature(self.places_client.search_nearby).parameters
             accepts_types = "included_types" in params or any(
                 p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
             )
             if accepts_types:
-                return await self.places_client.search_nearby(
+                status, latency_ms, pois = await self.places_client.search_nearby(
                     lat=lat,
                     lon=lon,
                     radius_m=PLACES_SEARCH_RADIUS_M,
                     included_types=PLACES_LIVE_INCLUDED_TYPES,
                 )
+            else:
+                status, latency_ms, pois = await self.places_client.search_nearby(
+                    lat=lat,
+                    lon=lon,
+                    radius_m=PLACES_SEARCH_RADIUS_M,
+                )
+
+            if len(pois) < 2:
+                if accepts_types:
+                    fb_status, fb_latency_ms, fb_pois = await self.places_client.search_nearby(
+                        lat=lat,
+                        lon=lon,
+                        radius_m=LIVE_GPS_FALLBACK_PLACES_RADIUS_M,
+                        included_types=PLACES_LIVE_INCLUDED_TYPES,
+                    )
+                else:
+                    fb_status, fb_latency_ms, fb_pois = await self.places_client.search_nearby(
+                        lat=lat,
+                        lon=lon,
+                        radius_m=LIVE_GPS_FALLBACK_PLACES_RADIUS_M,
+                    )
+                if len(fb_pois) > len(pois):
+                    return fb_status, latency_ms + fb_latency_ms, fb_pois
+            return status, latency_ms, pois
+
         return await self.places_client.search_nearby(
             lat=lat,
             lon=lon,

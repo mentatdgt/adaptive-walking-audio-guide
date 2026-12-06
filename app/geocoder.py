@@ -1,8 +1,9 @@
-"""Lightweight async reverse geocoder with spatial caching and recent-street tracking.
+"""Lightweight async reverse geocoder with spatial caching, Nominatim fallback, and recent-street tracking.
 
 Uses Google Geocoding API when `GOOGLE_MAPS_GEOCODING_API_KEY` or `GOOGLE_PLACES_API_KEY`
-is configured, and degrades gracefully to a coordinate label offline/unconfigured without
-ever blocking or raising.
+is configured, automatically falls back to OpenStreetMap Nominatim if Google Geocoding is
+denied/unavailable/empty, and degrades gracefully to fresh coordinate labels offline without
+ever blocking, raising, or freezing stale coordinates.
 """
 
 from __future__ import annotations
@@ -20,7 +21,9 @@ logger = logging.getLogger(__name__)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
 GEOCODING_URL = "https://maps.googleapis.com/maps/api/geocode/json"
-DEFAULT_REQUERY_DISPLACEMENT_M: float = 120.0
+NOMINATIM_URL = "https://nominatim.openstreetmap.org/reverse"
+NOMINATIM_USER_AGENT = "AdaptiveWalkingAudioGuide/0.3.1"
+DEFAULT_REQUERY_DISPLACEMENT_M: float = 70.0
 DEFAULT_GEOCODER_TIMEOUT_S: float = 2.0
 MAX_RECENT_STREETS: int = 3
 
@@ -34,6 +37,7 @@ class ReverseGeocoder:
         requery_displacement_m: float = DEFAULT_REQUERY_DISPLACEMENT_M,
         timeout_s: float = DEFAULT_GEOCODER_TIMEOUT_S,
         http_client: httpx.AsyncClient | None = None,
+        use_nominatim: bool | None = None,
     ) -> None:
         if api_key is not None:
             self._api_key = api_key
@@ -47,9 +51,17 @@ class ReverseGeocoder:
         self._timeout_s = float(timeout_s)
         self._external_client = http_client is not None
         self._client = http_client
+        # Keep explicit `ReverseGeocoder(api_key="")` offline unless caller opts in or provides a client
+        self._use_nominatim = (
+            bool(self._api_key or http_client is not None)
+            if use_nominatim is None
+            else bool(use_nominatim)
+        )
+        self._google_disabled: bool = False
 
         self._last_point: tuple[float, float] | None = None
         self._last_label: str = ""
+        self._last_label_is_fallback: bool = False
         self._last_street: str = ""
         self._last_area: str = ""
         self.recent_streets: list[str] = []
@@ -67,6 +79,7 @@ class ReverseGeocoder:
     def reset(self) -> None:
         self._last_point = None
         self._last_label = ""
+        self._last_label_is_fallback = False
         self._last_street = ""
         self._last_area = ""
         self.recent_streets = []
@@ -110,22 +123,50 @@ class ReverseGeocoder:
                 break
         return street, area, formatted
 
-    async def reverse_geocode(self, lat: float, lon: float) -> str:
-        """Return a human-readable street/area label, re-querying only after >=120m displacement."""
-        if (
-            self._last_point is not None
-            and self._last_label
-            and haversine_m(lat, lon, self._last_point[0], self._last_point[1])
-            < self._requery_displacement_m
-        ):
-            return self._last_label
+    @staticmethod
+    def _extract_nominatim_street_and_area(data: dict[str, Any]) -> tuple[str, str, str]:
+        address = data.get("address") or {}
+        street = ""
+        area = ""
+        if isinstance(address, dict):
+            for key in ("road", "pedestrian", "footway"):
+                val = str(address.get(key) or "").strip()
+                if val:
+                    street = val
+                    break
+            for key in ("suburb", "neighbourhood", "quarter", "city_district", "city"):
+                val = str(address.get(key) or "").strip()
+                if val:
+                    area = val
+                    break
+        formatted = str(data.get("name") or data.get("display_name") or "").strip()
+        return street, area, formatted
 
-        self._last_point = (lat, lon)
+    def _commit_resolved_label(self, street: str, area: str, formatted: str) -> str:
+        if street:
+            self._last_street = street
+            self._record_street(street)
+        if area:
+            self._last_area = area
 
-        if not self._api_key:
-            self._last_label = self._fallback_label(lat, lon)
-            return self._last_label
+        if street and area:
+            label = f"{street}, {area}"
+        elif street:
+            label = street
+        elif area:
+            label = area
+        elif formatted:
+            label = formatted
+        else:
+            return ""
 
+        self._last_label = label
+        self._last_label_is_fallback = False
+        return label
+
+    async def _query_google(self, lat: float, lon: float) -> str:
+        if not self._api_key or self._google_disabled:
+            return ""
         try:
             client = self._get_client()
             resp = await client.get(
@@ -136,42 +177,89 @@ class ReverseGeocoder:
                 },
                 timeout=self._timeout_s,
             )
+            if resp.status_code == 403:
+                self._google_disabled = True
+                logger.info("Google Geocoding returned HTTP 403; switching to Nominatim fallback.")
+                return ""
             if resp.status_code != 200:
-                logger.debug("Reverse geocoder HTTP %s; using fallback label.", resp.status_code)
-                self._last_label = self._last_label or self._fallback_label(lat, lon)
-                return self._last_label
+                logger.debug("Google Geocoding HTTP %s; trying Nominatim fallback.", resp.status_code)
+                return ""
 
             data = resp.json()
+            status = str(data.get("status") or "").upper()
+            if status == "REQUEST_DENIED":
+                self._google_disabled = True
+                logger.info("Google Geocoding returned REQUEST_DENIED; switching to Nominatim fallback.")
+                return ""
+
             results = data.get("results") or []
             if not results:
-                self._last_label = self._last_label or self._fallback_label(lat, lon)
-                return self._last_label
+                return ""
 
             street, area, formatted = self._extract_street_and_area(results)
-            if street:
-                self._last_street = street
-                self._record_street(street)
-            if area:
-                self._last_area = area
-
-            if street and area:
-                label = f"{street}, {area}"
-            elif street:
-                label = street
-            elif area:
-                label = area
-            elif formatted:
-                label = formatted
-            else:
-                label = self._fallback_label(lat, lon)
-
-            self._last_label = label
-            return label
+            return self._commit_resolved_label(street, area, formatted)
         except Exception as exc:
             # Never log request params or API keys; never raise into the GPS/WS loop.
-            logger.debug("Reverse geocoder failed (%s); using fallback label.", type(exc).__name__)
-            self._last_label = self._last_label or self._fallback_label(lat, lon)
+            logger.debug("Google Geocoding failed (%s); trying Nominatim fallback.", type(exc).__name__)
+            return ""
+
+    async def _query_nominatim(self, lat: float, lon: float) -> str:
+        if not self._use_nominatim:
+            return ""
+        try:
+            client = self._get_client()
+            resp = await client.get(
+                NOMINATIM_URL,
+                params={
+                    "format": "jsonv2",
+                    "lat": f"{lat:.6f}",
+                    "lon": f"{lon:.6f}",
+                    "zoom": 18,
+                    "addressdetails": 1,
+                },
+                headers={"User-Agent": NOMINATIM_USER_AGENT},
+                timeout=self._timeout_s,
+            )
+            if resp.status_code != 200:
+                logger.debug("Nominatim reverse geocode HTTP %s.", resp.status_code)
+                return ""
+
+            data = resp.json()
+            if not isinstance(data, dict) or data.get("error"):
+                return ""
+
+            street, area, formatted = self._extract_nominatim_street_and_area(data)
+            return self._commit_resolved_label(street, area, formatted)
+        except Exception as exc:
+            logger.debug("Nominatim reverse geocode failed (%s).", type(exc).__name__)
+            return ""
+
+    async def reverse_geocode(self, lat: float, lon: float) -> str:
+        """Return a human-readable street/area label, re-querying after >=70m or when prior label was a fallback."""
+        if (
+            self._last_point is not None
+            and self._last_label
+            and not self._last_label_is_fallback
+            and haversine_m(lat, lon, self._last_point[0], self._last_point[1])
+            < self._requery_displacement_m
+        ):
             return self._last_label
+
+        self._last_point = (lat, lon)
+
+        label = await self._query_google(lat, lon)
+        if label:
+            return label
+
+        label = await self._query_nominatim(lat, lon)
+        if label:
+            return label
+
+        # Always return fresh coordinates on fallback so coordinates are NEVER frozen/stale.
+        fallback = self._fallback_label(lat, lon)
+        self._last_label = fallback
+        self._last_label_is_fallback = True
+        return fallback
 
     def get_orientation_hint(self, current_label: str = "") -> str:
         """Generate dynamic walker-relative behind/ahead orientation hints from recent streets."""

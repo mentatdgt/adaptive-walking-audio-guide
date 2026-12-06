@@ -71,6 +71,9 @@
   const mobileStatusLabel = document.getElementById("mobileStatusLabel");
   const mobileWakePill = document.getElementById("mobileWakePill");
   const mobileLocationLabel = document.getElementById("mobileLocationLabel");
+  const mobilePermissionBanner = document.getElementById("mobilePermissionBanner");
+  const mobilePermissionTitle = document.getElementById("mobilePermissionTitle");
+  const mobilePermissionCopy = document.getElementById("mobilePermissionCopy");
   const btnMobileStartStop = document.getElementById("btnMobileStartStop");
   const mobileStartStopTitle = document.getElementById("mobileStartStopTitle");
   const mobileStartStopSub = document.getElementById("mobileStartStopSub");
@@ -127,6 +130,17 @@
   let currentSimState = "idle";
   let totalSteps = 24;
 
+  // WebSocket Heartbeat & Auto-Reconnect State
+  const WS_HEARTBEAT_INTERVAL_MS = 10000;
+  const WS_STALE_TIMEOUT_MS = 25000;
+  const WS_RECONNECT_DELAYS_MS = [1000, 2000, 4000, 8000, 12000];
+  let userInitiatedStop = false;
+  let wsHeartbeatTimer = null;
+  let lastWsMessageAt = 0;
+  let wsReconnectTimer = null;
+  let wsReconnectAttempts = 0;
+  let isReconnecting = false;
+
   // Live GPS & Compass Fusion State
   let gpsWatchId = null;
   let gpsHasInitialLock = false;
@@ -148,6 +162,8 @@
   let mobileWalkStarting = false;
   let pocketModeActive = false;
   let wakeLockSentinel = null;
+  let micPermissionError = null;
+  let gpsPermissionError = null;
 
   // Client Telemetry Auto-Sync State
   const pendingTelemetryBatch = [];
@@ -334,9 +350,51 @@
     "mode-navigation",
   ];
 
+  function isPermissionDeniedError(err) {
+    if (!err) return false;
+    if (err.code === 1) return true;
+    const name = String(err.name || "");
+    const msg = String(err.message || err || "");
+    return (
+      name === "NotAllowedError" ||
+      name === "PermissionDeniedError" ||
+      /not allowed|denied|permission/i.test(msg)
+    );
+  }
+
+  function updateMobilePermissionBanner() {
+    if (!mobilePermissionBanner || !mobilePermissionTitle || !mobilePermissionCopy) return;
+    if (!micPermissionError && !gpsPermissionError) {
+      mobilePermissionBanner.hidden = true;
+      mobilePermissionCopy.textContent = "";
+      return;
+    }
+    mobilePermissionBanner.hidden = false;
+    if (micPermissionError && gpsPermissionError) {
+      mobilePermissionTitle.textContent = "Location & Microphone Blocked";
+      mobilePermissionCopy.textContent =
+        "Location & Microphone blocked by browser — open directly in Safari (not an in-app browser) and set Location & Microphone to Allow in Site Settings.";
+    } else if (gpsPermissionError) {
+      mobilePermissionTitle.textContent = "Location Blocked";
+      mobilePermissionCopy.textContent =
+        "Location blocked by browser — open directly in Safari (not an in-app browser) and set Location to Allow in Site Settings.";
+    } else {
+      mobilePermissionTitle.textContent = "Microphone Blocked";
+      mobilePermissionCopy.textContent =
+        "Microphone blocked by browser — open directly in Safari (not an in-app browser) and set Microphone to Allow in Site Settings.";
+    }
+  }
+
+  function clearPermissionErrors() {
+    micPermissionError = null;
+    gpsPermissionError = null;
+    updateMobilePermissionBanner();
+  }
+
   function isWalkActive() {
     return Boolean(
       mobileWalkStarting ||
+        isReconnecting ||
         sessionStarted ||
         (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING))
     );
@@ -361,7 +419,10 @@
     const walkActive = isWalkActive();
     let statusClass = "status-companion";
     let statusLabel = walkActive ? (companionActivity || "COMPANION") : "READY";
-    if (currentMode === "NAVIGATION") {
+    if (isReconnecting) {
+      statusClass = "status-searching";
+      statusLabel = "RECONNECTING";
+    } else if (currentMode === "NAVIGATION") {
       statusClass = "status-navigation";
       statusLabel = "NAVIGATION";
     } else if (walkActive) {
@@ -407,6 +468,8 @@
     let gpsBadgeText = "GPS Ready";
     if (selectedSource === "simulator") {
       gpsBadgeText = "Simulator";
+    } else if (gpsPermissionError) {
+      gpsBadgeText = "GPS Blocked";
     } else if (lastGpsAccuracyM != null) {
       gpsBadgeText = `GPS ±${Math.round(lastGpsAccuracyM)}m`;
     } else if (gpsWatchId !== null || mobileWalkStarting) {
@@ -414,6 +477,7 @@
     }
     if (mobileGpsBadge) {
       mobileGpsBadge.textContent = gpsBadgeText;
+      mobileGpsBadge.classList.toggle("gps-blocked", Boolean(gpsPermissionError && selectedSource === "live_gps"));
     }
 
     if (btnMobileStartStop && mobileStartStopTitle && mobileStartStopSub) {
@@ -421,9 +485,11 @@
       btnMobileStartStop.classList.toggle("state-idle", !walkActive);
       if (walkActive) {
         mobileStartStopTitle.textContent = "STOP WALK";
-        mobileStartStopSub.textContent = mobileWalkStarting
-          ? "Acquiring mic, GPS & guide..."
-          : "End walk & save telemetry";
+        mobileStartStopSub.textContent = isReconnecting
+          ? `Reconnecting (${wsReconnectAttempts}/${WS_RECONNECT_DELAYS_MS.length})...`
+          : mobileWalkStarting
+            ? "Acquiring mic, GPS & guide..."
+            : "End walk & save telemetry";
       } else {
         mobileStartStopTitle.textContent = "START WALK";
         mobileStartStopSub.textContent = "Live GPS · Hands-Free Voice";
@@ -517,11 +583,17 @@
     if (selectedSource === "live_gps") {
       const distLabel = `${Math.round(liveWalkDistanceM)} m`;
       const accLabel = lastGpsAccuracyM != null ? `±${Math.round(lastGpsAccuracyM)}m` : "acquiring";
-      stepPill.textContent = gpsHasInitialLock ? `LIVE · ${distLabel}` : "LIVE GPS";
+      stepPill.textContent = gpsPermissionError
+        ? "GPS BLOCKED"
+        : gpsHasInitialLock
+          ? `LIVE · ${distLabel}`
+          : "LIVE GPS";
       stepProgressBar.style.width = gpsHasInitialLock ? "100%" : "0%";
-      stepDetailLabel.textContent = gpsHasInitialLock
-        ? `Live GPS · ${distLabel} walked · ${accLabel}`
-        : "Live GPS · Waiting for device GPS lock";
+      stepDetailLabel.textContent = gpsPermissionError
+        ? "Live GPS · Location permission blocked"
+        : gpsHasInitialLock
+          ? `Live GPS · ${distLabel} walked · ${accLabel}`
+          : "Live GPS · Waiting for device GPS lock";
       syncPocketModeUI();
       return;
     }
@@ -1512,12 +1584,16 @@
     const rms = computeRms(frame320);
     const nowMs = performance.now();
     const inGrace = nowMs < firstAudioGraceUntilMs;
-    const startThreshold = Math.max(0.032, noiseFloorRms * 3.0);
+    const isOutdoorLive = selectedSource === "live_gps";
+    const startThreshold = isOutdoorLive
+      ? Math.max(0.055, noiseFloorRms * 3.5)
+      : Math.max(0.032, noiseFloorRms * 3.0);
     const endThreshold = Math.max(0.018, noiseFloorRms * 1.8);
+    const noiseFloorCap = isOutdoorLive ? 0.08 : 0.02;
 
     // Freeze noise floor whenever user is speaking or guide audio is playing
     if (!handsFreeUserSpeaking && activeSources.size === 0 && !inGrace) {
-      noiseFloorRms = noiseFloorRms * 0.995 + Math.min(rms, 0.02) * 0.005;
+      noiseFloorRms = noiseFloorRms * 0.995 + Math.min(rms, noiseFloorCap) * 0.005;
     }
 
     if (!handsFreeUserSpeaking) {
@@ -1534,7 +1610,20 @@
       if (hits >= VAD_ONSET_HITS) {
         vadHitWindow.length = 0;
         if (activeSources.size > 0) {
-          triggerLocalHandsFreeBargeIn(rms);
+          if (isOutdoorLive) {
+            applyPreOnsetDuck(1200);
+            handsFreeUserSpeaking = true;
+            speechSilenceAccumMs = 0;
+            logEvent(
+              `hands-free outdoor speech onset -> soft duck (awaiting server VAD audio_clear) (rms=${rms.toFixed(3)}, floor=${noiseFloorRms.toFixed(3)})`,
+              {
+                event: "outdoor_soft_duck",
+                data: { rms: Number(rms.toFixed(4)), floor: Number(noiseFloorRms.toFixed(4)) },
+              }
+            );
+          } else {
+            triggerLocalHandsFreeBargeIn(rms);
+          }
         } else {
           clearDuckState(false);
           handsFreeUserSpeaking = true;
@@ -1682,6 +1771,8 @@
         micNode = processor;
       }
 
+      micPermissionError = null;
+      updateMobilePermissionBanner();
       updateMicStatusUI();
       logEvent(`Microphone initialized (${micCtx.sampleRate} Hz -> ${IN_SAMPLE_RATE} Hz, awaiting frames)`);
       return true;
@@ -1689,6 +1780,11 @@
       teardownMicrophone();
       micStatus.textContent = "Mic: Permission denied / error";
       micStatus.className = "mic-status";
+      if (isPermissionDeniedError(err)) {
+        micPermissionError = err.message || "Permission denied";
+        updateMobilePermissionBanner();
+        syncPocketModeUI();
+      }
       logEvent(`Mic error: ${err.message || err}`);
       return false;
     }
@@ -1727,18 +1823,28 @@
     return (prevDeg + delta * alpha + 360) % 360;
   }
 
-  async function requestCompassPermissionIfNeeded() {
+  function requestCompassPermissionIfNeeded() {
     if (
       typeof DeviceOrientationEvent !== "undefined" &&
       typeof DeviceOrientationEvent.requestPermission === "function"
     ) {
       try {
-        const res = await DeviceOrientationEvent.requestPermission();
-        logEvent(`Compass permission: ${res}`, { event: "compass_permission", data: { state: res } });
+        return Promise.resolve(DeviceOrientationEvent.requestPermission())
+          .then((res) => {
+            logEvent(`Compass permission: ${res}`, { event: "compass_permission", data: { state: res } });
+            if (res === "granted") {
+              detachCompassListener();
+              attachCompassListener();
+            }
+          })
+          .catch((err) => {
+            logEvent(`Compass permission skipped: ${err.message || err}`);
+          });
       } catch (err) {
         logEvent(`Compass permission skipped: ${err.message || err}`);
       }
     }
+    return Promise.resolve();
   }
 
   function attachCompassListener() {
@@ -1838,6 +1944,8 @@
 
     const isFirstLock = !gpsHasInitialLock;
     gpsHasInitialLock = true;
+    gpsPermissionError = null;
+    updateMobilePermissionBanner();
     lastKnownHeadingDeg = headingDeg;
     lastGpsAccuracyM = accuracy;
 
@@ -1873,12 +1981,41 @@
       3: "Signal timeout",
     };
     const reason = (err && codeMap[err.code]) || (err && err.message) || "Unknown GPS error";
+    if (isPermissionDeniedError(err)) {
+      gpsPermissionError = reason;
+      stopLiveGpsWatch();
+      if (contextLocation) {
+        contextLocation.textContent = "Live GPS · Location permission blocked";
+      }
+      updateMobilePermissionBanner();
+    }
     gpsReadout.textContent = `GPS error: ${reason}`;
     syncPocketModeUI();
     logEvent(`Live GPS error: ${reason}`, {
       event: "gps_error",
       data: { code: err ? err.code : null, reason },
     });
+  }
+
+  function kickoffUserGesturePermissions({ withWakeLock = false } = {}) {
+    clearPermissionErrors();
+    // Fire ALL iOS Safari user-gesture-gated APIs synchronously BEFORE any await:
+    // 1. Web Audio playback context create/resume
+    const playbackPromise = ensurePlaybackContext();
+    // 2. iOS DeviceOrientationEvent.requestPermission() (if present)
+    const compassPromise =
+      selectedSource === "live_gps"
+        ? requestCompassPermissionIfNeeded()
+        : Promise.resolve();
+    // 3. Live GPS watchPosition right on tap (buffers initial fix until session_ready)
+    if (selectedSource === "live_gps") {
+      startLiveGpsWatch();
+    }
+    // 4. Microphone getUserMedia capture
+    const micPromise = initMicrophoneUpfront();
+    // 5. Optional Screen Wake Lock
+    const wakeLockPromise = withWakeLock ? acquireWakeLock() : Promise.resolve();
+    return { playbackPromise, compassPromise, micPromise, wakeLockPromise };
   }
 
   function startLiveGpsWatch() {
@@ -1942,7 +2079,12 @@
     if (source !== "live_gps" && source !== "simulator") return;
     const changed = source !== selectedSource;
     if (fromUser && changed) {
+      userInitiatedStop = true;
+      cancelWsReconnect();
+      stopWsHeartbeat();
+      wsReconnectAttempts = 0;
       resetLiveGpsState();
+      clearPermissionErrors();
       if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
         const oldWs = ws;
         flushTelemetryOverWs();
@@ -1959,9 +2101,11 @@
         btnPause.disabled = true;
         updateMicStatusUI();
         try {
-          oldWs.close();
+          oldWs.close(1000, "source_changed");
         } catch (_) {}
       }
+      flushTelemetryViaBeacon();
+      activeSessionId = null;
     }
 
     selectedSource = source;
@@ -2160,6 +2304,10 @@
   async function handleMobileStartStopClick() {
     if (isWalkActive()) {
       // STOP WALK: clean shutdown, telemetry flush over WS + beacon, release Wake Lock & reset
+      userInitiatedStop = true;
+      cancelWsReconnect();
+      stopWsHeartbeat();
+      wsReconnectAttempts = 0;
       mobileWalkStarting = false;
       exitMobileDimScreen(false);
       resetLiveGpsState();
@@ -2183,10 +2331,11 @@
       setConnectionStatus("DISCONNECTED");
       if (activeWs && (activeWs.readyState === WebSocket.OPEN || activeWs.readyState === WebSocket.CONNECTING)) {
         try {
-          activeWs.close();
+          activeWs.close(1000, "user_stop");
         } catch (_) {}
       }
       flushTelemetryViaBeacon();
+      activeSessionId = null;
       updateMicStatusUI();
 
       sessionStarted = false;
@@ -2225,7 +2374,10 @@
       return;
     }
 
-    // START WALK: single-gesture Live GPS + Mic + Compass + Wake Lock + Web Audio + WS
+    // START WALK: fire ALL iOS-gated APIs synchronously BEFORE any await
+    userInitiatedStop = false;
+    cancelWsReconnect();
+    wsReconnectAttempts = 0;
     mobileWalkStarting = true;
     if (selectedSource !== "live_gps") {
       setSelectedSource("live_gps", false);
@@ -2238,16 +2390,11 @@
         btnHandsFree.querySelector(".btn-sub").textContent = "Speak naturally anytime to barge in & ask Q&A";
       }
     }
+    const { playbackPromise, micPromise } = kickoffUserGesturePermissions({ withWakeLock: true });
     syncPocketCaption("model", "Acquiring mic, Live GPS & audio guide...");
     syncPocketModeUI();
 
-    // Trigger gesture-sensitive APIs synchronously within the tap handler
-    const playbackPromise = ensurePlaybackContext();
-    const compassPromise = requestCompassPermissionIfNeeded();
-    const wakeLockPromise = acquireWakeLock();
-    const micPromise = initMicrophoneUpfront();
-
-    await Promise.all([playbackPromise, compassPromise, wakeLockPromise, micPromise]);
+    await Promise.allSettled([playbackPromise, micPromise]);
     if (micCtx && micCtx.state === "suspended") {
       await micCtx.resume().catch(() => {});
     }
@@ -2480,20 +2627,67 @@
   }
 
   // =========================================================================
-  // WebSocket Wire Handler
+  // WebSocket Wire Handler (Keepalive Heartbeat + Auto-Reconnect with Resume)
   // =========================================================================
 
-  function connectWebSocketAndPlay() {
+  function stopWsHeartbeat() {
+    if (wsHeartbeatTimer) {
+      clearInterval(wsHeartbeatTimer);
+      wsHeartbeatTimer = null;
+    }
+  }
+
+  function startWsHeartbeat() {
+    stopWsHeartbeat();
+    lastWsMessageAt = Date.now();
+    wsHeartbeatTimer = setInterval(() => {
+      if (!wsConnected || !ws || ws.readyState !== WebSocket.OPEN) return;
+      const idleMs = Date.now() - lastWsMessageAt;
+      if (idleMs > WS_STALE_TIMEOUT_MS) {
+        logEvent(
+          `WebSocket heartbeat stale (${idleMs}ms > ${WS_STALE_TIMEOUT_MS}ms) -> closing stale socket`,
+          { event: "ws_stale_timeout", data: { idle_ms: idleMs } }
+        );
+        try {
+          ws.close(4000, "heartbeat_timeout");
+        } catch (_) {}
+        return;
+      }
+      sendJson({ type: "ping", ts: Date.now() });
+    }, WS_HEARTBEAT_INTERVAL_MS);
+  }
+
+  function cancelWsReconnect() {
+    if (wsReconnectTimer) {
+      clearTimeout(wsReconnectTimer);
+      wsReconnectTimer = null;
+    }
+    isReconnecting = false;
+  }
+
+  function connectWebSocketAndPlay(options = {}) {
+    const isReconnect = Boolean(options && options.isReconnect);
+    if (!isReconnect) {
+      userInitiatedStop = false;
+      cancelWsReconnect();
+      wsReconnectAttempts = 0;
+    }
+
     if (ws && ws.readyState === WebSocket.OPEN) {
+      startWsHeartbeat();
       if (!sessionStarted) {
-        sendJson({ type: "start", route: "chinatown", source: selectedSource });
+        const startPayload = { type: "start", route: "chinatown", source: selectedSource };
+        if (isReconnect && activeSessionId) {
+          startPayload.session_id = activeSessionId;
+        }
+        sendJson(startPayload);
       } else if (currentSimState !== "playing") {
         sendJson({ type: "control", action: "play" });
         if (selectedSource === "live_gps") {
           updateStepUI(0, "playing");
         }
       }
-      if (selectedSource === "live_gps") {
+      if (selectedSource === "live_gps" && !gpsPermissionError) {
         startLiveGpsWatch();
       }
       return;
@@ -2504,8 +2698,17 @@
 
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
     const wsUrl = `${proto}//${window.location.host}/ws`;
-    setConnectionStatus("CONNECTING");
-    logEvent(`Connecting to ${wsUrl} (source=${selectedSource})`);
+    setConnectionStatus(
+      isReconnect
+        ? `RECONNECTING (${wsReconnectAttempts}/${WS_RECONNECT_DELAYS_MS.length})`
+        : "CONNECTING",
+      isReconnect ? "pill-reconnecting" : ""
+    );
+    logEvent(
+      isReconnect
+        ? `Reconnecting to ${wsUrl} (source=${selectedSource}, session=${activeSessionId || "new"})`
+        : `Connecting to ${wsUrl} (source=${selectedSource})`
+    );
 
     const socket = new WebSocket(wsUrl);
     ws = socket;
@@ -2513,6 +2716,7 @@
     socket.onopen = () => {
       if (ws !== socket) return;
       wsConnected = true;
+      lastWsMessageAt = Date.now();
       currentEpoch = 0;
       bargeInBlockedEpoch = -1;
       clearBargeInBlockTimer();
@@ -2526,18 +2730,27 @@
       btnReset.disabled = false;
       btnPause.disabled = false;
       startTelemetryFlushTimer();
-      logEvent(`WebSocket open -> sending start (source=${selectedSource})`, {
-        event: "ws_open",
-        data: { source: selectedSource },
-      });
-      sendJson({ type: "start", route: "chinatown", source: selectedSource });
-      if (selectedSource === "live_gps") {
+      startWsHeartbeat();
+      const startPayload = { type: "start", route: "chinatown", source: selectedSource };
+      if (isReconnect && activeSessionId) {
+        startPayload.session_id = activeSessionId;
+      }
+      logEvent(
+        `WebSocket open -> sending start (source=${selectedSource}${startPayload.session_id ? `, resume=${startPayload.session_id}` : ""})`,
+        {
+          event: "ws_open",
+          data: { source: selectedSource, resumed: Boolean(startPayload.session_id) },
+        }
+      );
+      sendJson(startPayload);
+      if (selectedSource === "live_gps" && !gpsPermissionError) {
         startLiveGpsWatch();
       }
     };
 
     socket.onmessage = (evt) => {
       if (ws !== socket) return;
+      lastWsMessageAt = Date.now();
       let msg;
       try {
         msg = JSON.parse(evt.data);
@@ -2545,20 +2758,33 @@
         logEvent(`Failed to parse WS JSON: ${err}`);
         return;
       }
+      if (msg && msg.type === "pong") {
+        return; // Silent heartbeat acknowledgement
+      }
       handleServerMessage(msg);
     };
 
     socket.onerror = () => {
       if (ws !== socket) return;
-      setConnectionStatus("WS ERROR", "pill-error");
+      if (!isReconnecting) {
+        setConnectionStatus("WS ERROR", "pill-error");
+      }
       logEvent("WebSocket error", { event: "ws_error" });
     };
 
     socket.onclose = (evt) => {
       if (ws !== socket) return;
       ws = null;
+      const wasSessionStarted = sessionStarted;
+      const closeCode = evt && typeof evt.code === "number" ? evt.code : 0;
+      const shouldAutoReconnect =
+        !userInitiatedStop &&
+        (wasSessionStarted || isReconnecting) &&
+        closeCode !== 4401 &&
+        closeCode !== 1000;
+
       stopLocalAudioPlayback(null);
-      stopLiveGpsWatch();
+      stopWsHeartbeat();
       stopTelemetryFlushTimer();
       clearBargeInBlockTimer();
       wsConnected = false;
@@ -2575,18 +2801,58 @@
       drainedUtterances.clear();
       telemetryEpoch.textContent = "0";
       btnPtt.classList.remove("ptt-active");
-      setConnectionStatus("DISCONNECTED");
       btnNav.disabled = true;
       btnPtt.disabled = true;
       btnReset.disabled = true;
       btnPause.disabled = true;
+
+      if (shouldAutoReconnect && wsReconnectAttempts < WS_RECONNECT_DELAYS_MS.length) {
+        // Unexpected drop during active walk: keep GPS watch & activeSessionId intact and auto-reconnect
+        const delayMs = WS_RECONNECT_DELAYS_MS[wsReconnectAttempts];
+        wsReconnectAttempts += 1;
+        isReconnecting = true;
+        setConnectionStatus(
+          `RECONNECTING (${wsReconnectAttempts}/${WS_RECONNECT_DELAYS_MS.length})`,
+          "pill-reconnecting"
+        );
+        updateMicStatusUI();
+        syncPocketModeUI();
+        logEvent(
+          `WebSocket dropped (code=${closeCode}) -> reconnecting in ${delayMs}ms (attempt ${wsReconnectAttempts}/${WS_RECONNECT_DELAYS_MS.length})`,
+          {
+            event: "ws_reconnecting",
+            data: { code: closeCode, delay_ms: delayMs, attempt: wsReconnectAttempts },
+          }
+        );
+        wsReconnectTimer = setTimeout(() => {
+          wsReconnectTimer = null;
+          if (!userInitiatedStop && isReconnecting) {
+            connectWebSocketAndPlay({ isReconnect: true });
+          }
+        }, delayMs);
+        return;
+      }
+
+      cancelWsReconnect();
+      wsReconnectAttempts = 0;
+      stopLiveGpsWatch();
+      setConnectionStatus(
+        closeCode === 4401 ? "AUTH REQUIRED" : "DISCONNECTED",
+        closeCode === 4401 ? "pill-error" : ""
+      );
       updateMicStatusUI();
       syncPocketModeUI();
-      const closeCode = evt && typeof evt.code === "number" ? evt.code : 0;
-      logEvent(
-        `WebSocket closed (code=${closeCode}) -> flushed playback & reset epoch=0`,
-        { event: "ws_close", data: { code: closeCode } }
-      );
+      if (shouldAutoReconnect) {
+        logEvent(
+          `WebSocket reconnect exhausted after ${WS_RECONNECT_DELAYS_MS.length} attempts (code=${closeCode})`,
+          { event: "ws_reconnect_exhausted", data: { code: closeCode } }
+        );
+      } else {
+        logEvent(
+          `WebSocket closed (code=${closeCode}) -> flushed playback & reset epoch=0`,
+          { event: "ws_close", data: { code: closeCode } }
+        );
+      }
       flushTelemetryViaBeacon();
     };
   }
@@ -2595,6 +2861,8 @@
     switch (msg.type) {
       case "session_ready":
         sessionStarted = true;
+        isReconnecting = false;
+        wsReconnectAttempts = 0;
         activeSessionId = msg.session_id || activeSessionId;
         bargeInBlockedEpoch = -1;
         micFirstChunkLogged = false;
@@ -2607,6 +2875,7 @@
         modelPill.textContent = `model: ${msg.model || "--"}`;
         telemetryRun.textContent = msg.run_id || "--";
         updateMicStatusUI();
+        syncPocketModeUI();
         logEvent(
           `session_ready session=${msg.session_id} model=${msg.model} run=${msg.run_id} route=${msg.route} source=${selectedSource}`,
           { event: "session_ready", data: { session_id: msg.session_id, model: msg.model, source: selectedSource } }
@@ -2798,6 +3067,9 @@
       const isPausedOrMuted = currentSimState === "paused" || !handsFreeEnabled;
       if (!isPausedOrMuted) {
         // Pause walk & mute hands-free mic
+        userInitiatedStop = true;
+        cancelWsReconnect();
+        stopWsHeartbeat();
         stopLiveGpsWatch();
         sendJson({ type: "control", action: "pause" });
         stopLocalAudioPlayback(null);
@@ -2815,20 +3087,20 @@
         syncPocketModeUI();
         logEvent("Pocket Mode: Paused walk & muted mic", { event: "pocket_pause_mute" });
       } else {
-        // Resume walk & unmute hands-free mic
-        await ensurePlaybackContext();
+        // Resume walk & unmute hands-free mic (fire all iOS-gated APIs synchronously before any await)
+        userInitiatedStop = false;
+        cancelWsReconnect();
+        wsReconnectAttempts = 0;
         handsFreeEnabled = true;
         if (btnHandsFree) {
           btnHandsFree.classList.add("handsfree-on");
           btnHandsFree.querySelector(".btn-title").textContent = "Hands-Free Voice: ON";
           btnHandsFree.querySelector(".btn-sub").textContent = "Speak naturally anytime to barge in & ask Q&A";
         }
-        await initMicrophoneUpfront();
+        const { playbackPromise, micPromise } = kickoffUserGesturePermissions({ withWakeLock: true });
+        await Promise.allSettled([playbackPromise, micPromise]);
         if (micCtx && micCtx.state === "suspended") {
-          await micCtx.resume();
-        }
-        if (selectedSource === "live_gps") {
-          await requestCompassPermissionIfNeeded();
+          await micCtx.resume().catch(() => {});
         }
         connectWebSocketAndPlay();
         currentSimState = "playing";
@@ -2842,18 +3114,21 @@
   }
 
   btnPlay.addEventListener("click", async () => {
-    await ensurePlaybackContext();
-    await initMicrophoneUpfront();
+    userInitiatedStop = false;
+    cancelWsReconnect();
+    wsReconnectAttempts = 0;
+    const { playbackPromise, micPromise } = kickoffUserGesturePermissions({ withWakeLock: false });
+    await Promise.allSettled([playbackPromise, micPromise]);
     if (micCtx && micCtx.state === "suspended") {
-      await micCtx.resume();
-    }
-    if (selectedSource === "live_gps") {
-      await requestCompassPermissionIfNeeded();
+      await micCtx.resume().catch(() => {});
     }
     connectWebSocketAndPlay();
   });
 
   btnPause.addEventListener("click", () => {
+    userInitiatedStop = true;
+    cancelWsReconnect();
+    stopWsHeartbeat();
     stopLiveGpsWatch();
     sendJson({ type: "control", action: "pause" });
     if (selectedSource === "live_gps") {
@@ -2872,8 +3147,13 @@
   });
 
   btnReset.addEventListener("click", () => {
+    userInitiatedStop = true;
+    cancelWsReconnect();
+    stopWsHeartbeat();
+    wsReconnectAttempts = 0;
     resetLiveGpsState();
     flushTelemetryOverWs();
+    activeSessionId = null;
     navTriggeredAt = null;
     navPendingFirstAudio = false;
     activePoiId = null;

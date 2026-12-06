@@ -48,6 +48,8 @@ logger = logging.getLogger(__name__)
 
 BYTES_PER_SECOND_OUT = AUDIO_OUT_RATE_HZ * 2  # 24 kHz * 16-bit mono = 48,000 B/s
 BYTES_PER_MS_OUT = BYTES_PER_SECOND_OUT / 1000.0  # 48 B/ms
+QA_STALL_WATCHDOG_S: float = 15.0
+QA_STALL_HARD_CEILING_S: float = 12.0
 
 SYSTEM_INSTRUCTION = (
     "You are a calm, understated, unhurried urban walking audio guide accompanying a listener "
@@ -98,6 +100,10 @@ LIVE_GPS_SYSTEM_INSTRUCTION = (
     "local friend or documentary narrator—never bright, chirpy, theatrical, or overly animated, and "
     "avoid peppy tour-guide enthusiasm or exclamation marks.\n"
     "GLOBAL RULES:\n"
+    "- Live Location Awareness: You DO know the listener's live walking location from the latest "
+    "[CONTEXT UPDATE] (current street, neighborhood, nearby places, and meters walked). Always "
+    "answer 'where am I' or nearby-place questions directly from the latest [CONTEXT UPDATE], and "
+    "NEVER claim you do not know or do not have access to the listener's location.\n"
     "- Units: Always express every distance strictly in meters (never feet, yards, or miles).\n"
     "- STRICT ZERO-COMPASS RULE: NEVER say 'north', 'south', 'east', 'west', 'northeast', "
     "'northwest', 'southeast', or 'southwest' as directions—NOT EVEN if a Google Search result "
@@ -232,6 +238,8 @@ class GuideSession:
         self._user_speech_active: bool = False
         self._qa_open: bool = False
         self._qa_cleared_audio: bool = False
+        self._qa_opened_by_server_vad: bool = False
+        self._qa_started_mono: float = 0.0
         self._model_turn_pending: bool = False
         self._qa_watchdog_task: asyncio.Task[None] | None = None
 
@@ -316,6 +324,8 @@ class GuideSession:
         self._user_speech_active = False
         self._qa_open = False
         self._qa_cleared_audio = False
+        self._qa_opened_by_server_vad = False
+        self._qa_started_mono = 0.0
         self._model_turn_pending = False
         self._cancel_qa_watchdog()
 
@@ -378,16 +388,23 @@ class GuideSession:
         self,
         expected_epoch: int,
         expected_utt: str,
-        timeout_s: float = 15.0,
+        timeout_s: float | None = None,
     ) -> None:
-        """Re-arm stall watchdog; releases stuck flags if genuinely stalled without canceling Search Q&A."""
+        """Re-arm stall watchdog with a non-resetting hard ceiling so noise cannot extend stalls."""
         self._cancel_qa_watchdog()
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
+        base_timeout = QA_STALL_WATCHDOG_S if timeout_s is None else timeout_s
+        if self._qa_started_mono > 0.0:
+            elapsed = time.monotonic() - self._qa_started_mono
+            remaining = max(0.5, QA_STALL_HARD_CEILING_S - elapsed)
+            effective_timeout = min(base_timeout, remaining)
+        else:
+            effective_timeout = base_timeout
         self._qa_watchdog_task = loop.create_task(
-            self._qa_watchdog_coro(expected_epoch, expected_utt, timeout_s)
+            self._qa_watchdog_coro(expected_epoch, expected_utt, effective_timeout)
         )
 
     async def _qa_watchdog_coro(
@@ -421,6 +438,8 @@ class GuideSession:
             self._user_speech_active = False
             self._qa_open = False
             self._qa_cleared_audio = False
+            self._qa_opened_by_server_vad = False
+            self._qa_started_mono = 0.0
             self._ptt_active = False
             self.playback_ends_at = 0.0
             self._emit_nowait(
@@ -440,6 +459,10 @@ class GuideSession:
         self.utterance_id = _mint_utterance_id("voice")
         self._qa_open = True
         self._qa_cleared_audio = False
+        self._qa_opened_by_server_vad = (
+            source.startswith("server_vad") or source == "server_interrupted"
+        )
+        self._qa_started_mono = time.monotonic()
         self._user_speech_active = True
         self.awaiting_turn_start = True
         self._reset_model_accumulators()
@@ -496,6 +519,10 @@ class GuideSession:
         self.playback_ends_at = 0.0
         self._qa_open = True
         self._qa_cleared_audio = True
+        self._qa_opened_by_server_vad = (
+            source.startswith("server_vad") or source == "server_interrupted"
+        )
+        self._qa_started_mono = time.monotonic()
         self._user_speech_active = True
         self.awaiting_turn_start = True
         self._reset_model_accumulators()
@@ -532,7 +559,7 @@ class GuideSession:
             )
 
     async def voice_end(self) -> None:
-        """Mark end of client-detected speech; flush audio_stream_end only if Gemini already heard this QA turn."""
+        """Mark end of client-detected speech; flush audio_stream_end if Gemini already heard this QA turn."""
         async with self._turn_lock:
             self._user_speech_active = False
             if (
@@ -540,13 +567,21 @@ class GuideSession:
                 and not self.turn_open
                 and self._audio_bytes == 0
                 and not self.discard_superseded_turn
-                and self._user_transcript.strip()
                 and self._session is not None
+                and (
+                    bool(self._user_transcript.strip())
+                    or (
+                        self._qa_opened_by_server_vad
+                        and self._qa_started_mono > 0.0
+                        and (time.monotonic() - self._qa_started_mono) >= 1.0
+                    )
+                )
             ):
                 logger.info(
-                    "Hands-free voice_end -> flushing audio_stream_end (epoch=%d utt=%s)",
+                    "Hands-free voice_end -> flushing audio_stream_end (epoch=%d utt=%s, server_vad=%s)",
                     self.epoch,
                     self.utterance_id,
+                    self._qa_opened_by_server_vad,
                 )
                 await self._session.send_realtime_input(audio_stream_end=True)
             if self._qa_open:
@@ -570,6 +605,8 @@ class GuideSession:
             self._user_speech_active = False
             self._qa_open = False
             self._qa_cleared_audio = False
+            self._qa_opened_by_server_vad = False
+            self._qa_started_mono = 0.0
             self._reset_model_accumulators()
             self._reset_user_accumulators()
             return self.epoch
@@ -631,6 +668,8 @@ class GuideSession:
             self._cancel_qa_watchdog()
             self._qa_open = False
             self._qa_cleared_audio = False
+            self._qa_opened_by_server_vad = False
+            self._qa_started_mono = 0.0
             self._user_speech_active = False
             self.awaiting_turn_start = True
             self._model_turn_pending = True
@@ -708,6 +747,8 @@ class GuideSession:
             self.playback_ends_at = 0.0
             self._qa_open = False
             self._qa_cleared_audio = False
+            self._qa_opened_by_server_vad = False
+            self._qa_started_mono = 0.0
             self._user_speech_active = False
             self._reset_model_accumulators()
             self.awaiting_turn_start = True
@@ -760,6 +801,8 @@ class GuideSession:
             self._ptt_active = True
             self._qa_open = True
             self._qa_cleared_audio = True
+            self._qa_opened_by_server_vad = False
+            self._qa_started_mono = time.monotonic()
             self._user_speech_active = True
             self.awaiting_turn_start = False
             self._reset_model_accumulators()
@@ -836,6 +879,9 @@ class GuideSession:
         if "START" in va_type or va_type.endswith("SOS"):
             if self._qa_open and not self.turn_open and self._audio_bytes == 0:
                 self._user_speech_active = True
+                self._qa_opened_by_server_vad = True
+                if self._qa_started_mono <= 0.0:
+                    self._qa_started_mono = time.monotonic()
                 self._schedule_qa_watchdog(self.epoch, self.utterance_id)
                 return
             if (
@@ -1046,6 +1092,8 @@ class GuideSession:
             self._user_speech_active = False
             self._qa_open = False
             self._qa_cleared_audio = False
+            self._qa_opened_by_server_vad = False
+            self._qa_started_mono = 0.0
             self._emit_nowait(
                 TurnCompleteEvent(
                     epoch=self.epoch,
@@ -1086,6 +1134,8 @@ class GuideSession:
                 self.awaiting_turn_start = False
                 self._user_speech_active = False
                 self._qa_open = False
+                self._qa_opened_by_server_vad = False
+                self._qa_started_mono = 0.0
                 self._emit_nowait(
                     ErrorEvent(
                         code="gemini_live_disconnected",

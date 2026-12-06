@@ -17,6 +17,7 @@ Endpoints:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -54,8 +55,8 @@ logger = logging.getLogger(__name__)
 BASE_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = BASE_DIR / "static"
 
-APP_VERSION = "v0.3.0-live-gps"
-APP_UPDATED_AT = "2026-12-06 12:00 SGT"
+APP_VERSION = "v0.3.1-live-gps"
+APP_UPDATED_AT = "2026-12-06 14:20 SGT"
 
 AUTH_COOKIE_NAME = "walk_auth"
 AUTH_COOKIE_MAX_AGE_S = 2592000  # 30 days
@@ -471,9 +472,11 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
         return
 
     await websocket.accept()
+    send_lock = asyncio.Lock()
 
     async def send_event(event: ServerEvent) -> None:
-        await websocket.send_json(event.model_dump(mode="json"))
+        async with send_lock:
+            await websocket.send_text(event.model_dump_json())
 
     session = WalkSession(
         send_event=send_event,
@@ -485,6 +488,12 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
     try:
         while True:
             raw_data = await websocket.receive_json()
+            if isinstance(raw_data, dict) and raw_data.get("type") == "ping":
+                async with send_lock:
+                    await websocket.send_text(
+                        json.dumps({"type": "pong", "ts": raw_data.get("ts")})
+                    )
+                continue
             try:
                 message = CLIENT_MESSAGE_ADAPTER.validate_python(raw_data)
             except ValidationError as exc:
