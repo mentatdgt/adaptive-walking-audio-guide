@@ -1,0 +1,83 @@
+# Guardrails against agent-config supply-chain attacks (e.g. the "AI Hulud" worm)
+# and committed secrets. Fails loudly when a change adds or edits files that AI
+# coding tools run automatically. To approve an intended change on a PR, add the
+# label "agent-config-reviewed". Direct pushes to main still run this check, so a
+# failure email is your alert that a config changed without review.
+name: guardrails
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  autorun-configs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Flag changes to files AI tools run automatically
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          APPROVED: ${{ contains(github.event.pull_request.labels.*.name, 'agent-config-reviewed') }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # A push to main that came from a merged PR carrying the label counts as reviewed.
+          if [ "$EVENT" = "push" ]; then
+            APPROVED=$(gh api "repos/$REPO/commits/$HEAD/pulls" --jq 'any(.[]; .merged_at != null and any(.labels[]; .name == "agent-config-reviewed"))' 2>/dev/null || echo false)
+          fi
+          pattern='(^|/)(\.claude/(settings[^/]*\.json|hooks/|agents/|commands/|skills/)|CLAUDE\.md$|AGENTS\.md$|GEMINI\.md$|\.cursor/|\.cursorrules$|\.gemini/|\.codex/|\.windsurf|\.vscode/(tasks|settings|launch)\.json$|\.mcp\.json$|\.husky/|\.devcontainer/)|^\.github/[^/]*\.(js|cjs|mjs|sh|py)$|(^|/)setup\.(js|cjs|mjs|sh)$'
+          if [ "$EVENT" = "workflow_dispatch" ] || [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
+            changed=$(git ls-files)
+          else
+            changed=$(git diff --name-only "$BASE" "$HEAD")
+          fi
+          hits=$(printf '%s\n' "$changed" | grep -E "$pattern" || true)
+          # install-time scripts in package.json
+          for f in $(printf '%s\n' "$changed" | grep -E '(^|/)package\.json$' || true); do
+            [ -f "$f" ] && grep -qE '"(pre|post)?install"|"prepare"' "$f" && hits="$hits"$'\n'"$f (install script)"
+          done
+          # dangerous settings anywhere in the tree
+          danger=$(git grep -nE '"hooks"[[:space:]]*:|alwaysApply:[[:space:]]*true|"runOn"[[:space:]]*:[[:space:]]*"folderOpen"|@latest' -- '*.claude/*.json' '*.mcp.json' '*.mdc' '*.cursorrules' '*.vscode/tasks.json' '*.gemini/*' || true)
+          hits=$(printf '%s\n' "$hits" | sed '/^$/d')
+          if [ -n "$danger" ] && [ "$APPROVED" != "true" ]; then
+            echo "::error::Auto-running agent settings found (hooks, alwaysApply, folderOpen tasks or unpinned @latest):"
+            echo "$danger"
+            exit 1
+          fi
+          if [ -n "$hits" ]; then
+            if [ "$APPROVED" = "true" ]; then
+              echo "Agent-config changes approved by label:"; echo "$hits"; exit 0
+            fi
+            echo "::error::This change touches files that AI coding tools trust or run automatically. Review them, then add the 'agent-config-reviewed' label:"
+            echo "$hits"
+            exit 1
+          fi
+          echo "No agent-config changes."
+
+  secrets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install gitleaks (pinned, checksum-verified)
+        run: |
+          curl -sSL -o /tmp/gl.tgz https://github.com/gitleaks/gitleaks/releases/download/v8.21.2/gitleaks_8.21.2_linux_x64.tar.gz
+          echo "5bc41815076e6ed6ef8fbecc9d9b75bcae31f39029ceb55da08086315316e3ba  /tmp/gl.tgz" | sha256sum -c -
+          tar -xzf /tmp/gl.tgz -C /tmp gitleaks
+      - name: Scan history for secrets
+        run: /tmp/gitleaks git . --redact --no-banner -v
