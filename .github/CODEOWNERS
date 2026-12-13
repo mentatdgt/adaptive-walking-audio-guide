@@ -1,0 +1,11 @@
+# Files AI coding tools trust or run automatically. Changes here need the owner's review.
+# (Enforced once branch protection with "Require review from Code Owners" is on.)
+* @mentatdgt
+/.github/ @mentatdgt
+/.claude/ @mentatdgt
+/.cursor/ @mentatdgt
+/.gemini/ @mentatdgt
+/.vscode/ @mentatdgt
+/.mcp.json @mentatdgt
+/CLAUDE.md @mentatdgt
+/AGENTS.md @mentatdgt
